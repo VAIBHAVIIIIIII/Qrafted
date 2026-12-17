@@ -30,6 +30,7 @@ import engine
 import figures
 import imports
 import library
+import library_import
 import notify
 import patterns
 import printing
@@ -1246,6 +1247,44 @@ def owner_library_upload(ctx):
     first = 1 if str(ctx.body.get("filename") or "").lower().endswith(".json") else 2
     res["errors"] = [{"row": e["n"] + first - 1, "error": e["error"]} for e in res["errors"][:200]]
     return res
+
+
+def _owner_upload_opts(ctx):
+    """subject, exams, year, paper and sitting for a file upload, from the query string."""
+    q = lambda k: (ctx.query.get(k, [""])[0] or "").strip()  # noqa: E731
+    try:
+        exams = library.parse_exams(q("exams"))
+    except library.LibraryError as exc:
+        raise ApiError(400, str(exc))
+    if q("year") and not q("year").isdigit():
+        raise ApiError(400, "The year is a number, like 2024.")
+    return {"subject": syllabus.master_subject(q("subject")) if q("subject") else None, "exams": exams,
+            "year": q("year") or None, "source_ref": q("ref")[:200], "shift": q("shift")[:80], "filename": q("filename")[:120]}
+
+
+@route("POST", r"/api/owner/library/pdf", role="owner", raw=True)
+def owner_library_pdf(ctx):
+    """An official past paper (PDF): Gemini reads it in the background; the page polls /api/owner/library/jobs."""
+    try:
+        job = library_import.start_pdf_job(ctx.raw or b"", _owner_upload_opts(ctx))
+    except library.LibraryError as exc:
+        raise ApiError(400, str(exc))
+    return {"job": job}
+
+
+@route("GET", r"/api/owner/library/jobs", role="owner")
+def owner_library_jobs(ctx):
+    return {"jobs": library_import.list_jobs()}
+
+
+@route("POST", r"/api/owner/library/zip", role="owner", raw=True)
+def owner_library_zip(ctx):
+    """An "Export questions" zip from a Qrafted bank."""
+    opts = _owner_upload_opts(ctx)
+    try:
+        return library_import.load_export_zip(ctx.raw or b"", {k: opts[k] for k in ("subject", "exams", "year", "source_ref", "shift")})
+    except library.LibraryError as exc:
+        raise ApiError(400, str(exc))
 
 
 @route("POST", r"/api/owner/library/delete", role="owner")

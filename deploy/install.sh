@@ -40,7 +40,9 @@ echo "== Packages"
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -q
 # python3-cryptography: web push; python3-pil: compressing pictures; sqlite3: inspecting files by hand
-apt-get install -y -q python3 python3-cryptography python3-pil sqlite3 rsync curl gnupg debian-keyring debian-archive-keyring apt-transport-https
+apt-get install -y -q python3 python3-cryptography python3-pil sqlite3 poppler-utils rsync curl gnupg debian-keyring debian-archive-keyring apt-transport-https
+# pypdf: splitting PDFs into page groups for Gemini (Ubuntu 24.04 packages it; 22.04 gets it from PyPI)
+apt-get install -y -q python3-pypdf 2>/dev/null || { apt-get install -y -q python3-pip && pip3 install -q pypdf 2>/dev/null || pip3 install -q --break-system-packages pypdf; }
 if ! command -v caddy >/dev/null; then
   # Caddy's official package repository (https://caddyserver.com/docs/install#debian-ubuntu-raspbian)
   curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/gpg.key' | gpg --dearmor --yes -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg

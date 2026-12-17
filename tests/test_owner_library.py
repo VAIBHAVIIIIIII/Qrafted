@@ -97,5 +97,89 @@ class OwnerLibraryTests(ServerCase):
         self.assertNotIn("Sample", json.dumps(o.json("GET", "/api/owner/institutes")[1]))
 
 
+class LibraryFileTests(ServerCase):
+    def owner(self):
+        return OwnerLibraryTests.owner(self)
+
+    def test_export_zip_goes_into_the_library(self):
+        import io as _io
+        import zipfile
+        kin_name = __import__("syllabus").load()["topics"][KIN]["name"]
+        bank = {"exam": "JEE_MAIN", "subject": "Physics", "questions": [
+            {"topic": kin_name, "type": "numerical", "difficulty": "easy", "question": "Sample zip question one", "answer": "4",
+             "options": ["", "", "", ""], "figure": "fig_1.png", "solution_figure": ""},
+            {"topic": kin_name, "type": "mcq_single", "difficulty": "hard", "question": "Sample zip question two [[fig:7|50]]",
+             "options": ["a", "b", "c", "d"], "answer": "C", "figure": "", "inline_figures": {"7": "fig_7.png"}},
+            {"topic": "Not a topic", "type": "numerical", "difficulty": "easy", "question": "Sample zip bad topic", "answer": "1"}],
+            "paragraphs": [{"topic": kin_name, "text": "Sample zip paragraph", "figure": "",
+                            "questions": [{"type": "numerical", "difficulty": "easy", "question": "Part one", "answer": "2"}]}]}
+        buf = _io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            zf.writestr("export/questions.json", json.dumps([bank]))
+            zf.writestr("export/figures/fig_1.png", png_bytes((1, 2, 3)))
+            zf.writestr("export/figures/fig_7.png", png_bytes((7, 7, 7)))
+        o = self.owner()
+        status, res = o.request("POST", "/api/owner/library/zip?year=2022&ref=Sample%20paper", raw=buf.getvalue(),
+                                headers={"Content-Type": "application/zip"})
+        res = json.loads(res)
+        self.assertEqual(status, 200, res)
+        self.assertEqual((res["added"], len(res["errors"])), (3, 1))
+        lst = o.json("GET", "/api/owner/library/questions?q=zip")[1]["questions"]
+        two = next(q for q in lst if "two" in q["text"])
+        self.assertNotIn("[[fig", two["text"])
+        self.assertTrue(two["figure_url"])
+        self.assertEqual({q["year"] for q in lst}, {2022})
+        self.assertEqual(lst[0]["exams"], ["JEE_MAIN"])
+        status, _ = o.request("POST", "/api/owner/library/zip", raw=b"not a zip", headers={"Content-Type": "application/zip"})
+        self.assertEqual(status, 400)
+
+    def test_pdf_needs_an_exam_and_gemini(self):
+        from test_imports import blank_pdf
+        o = self.owner()
+        hdr = {"X-Qrafted": "1", "Content-Type": "application/pdf"}
+        status, body = o.request("POST", "/api/owner/library/pdf?exams=JEE_MAIN", raw=b"nope", headers=hdr)
+        self.assertEqual(status, 400)
+        saved = os.environ.pop("GEMINI_API_KEY", None)
+        try:
+            status, body = o.request("POST", "/api/owner/library/pdf?exams=JEE_MAIN", raw=blank_pdf(1), headers=hdr)
+        finally:
+            if saved is not None:
+                os.environ["GEMINI_API_KEY"] = saved
+        self.assertEqual(status, 400)
+        self.assertIn(b"GEMINI_API_KEY", body)
+        self.assertEqual(o.json("GET", "/api/owner/library/jobs")[1]["jobs"], [])
+
+    def test_pdf_reading_loads_complete_questions(self):
+        import library_import
+        import syllabus
+        from test_imports import blank_pdf
+        kin_name = syllabus.load()["topics"][KIN]["name"]
+        path = os.path.join(self.data, "paper.pdf")
+        with open(path, "wb") as fh:
+            fh.write(blank_pdf(4))
+
+        def fake_extract(subject, topics, data, log, label):
+            self.assertIn(kin_name, topics)
+            if not label.endswith("1/2"):
+                return {"questions": [], "answer_key": []}
+            return {"questions": [
+                {"number": "1", "text": "Sample pdf question one", "qtype": "numerical", "options": ["", "", "", ""], "answer": "5", "topic": kin_name, "difficulty": "easy"},
+                {"number": "2", "text": "Sample pdf question two", "qtype": "numerical", "options": ["", "", "", ""], "answer": "", "topic": kin_name},
+                {"number": "3", "text": "Sample pdf question three", "qtype": "mcq_single", "options": ["a", "b", "c", "d"], "answer": "", "topic": kin_name},
+                {"number": "4", "text": "Sample pdf question four", "qtype": "numerical", "options": ["", "", "", ""], "answer": "1", "topic": kin_name, "has_figure": True},
+                {"number": "5", "text": "Part A", "qtype": "numerical", "options": ["", "", "", ""], "answer": "2", "topic": kin_name,
+                 "passage": "Sample pdf paragraph", "passage_key": "P1"}],
+                "answer_key": [{"number": "3", "answer": "D"}]}
+        job = {"id": "t", "added": 0, "duplicates": 0, "left": [], "log": []}
+        library_import.read_pdf_into_library(path, {"subject": "physics", "exams": ["JEE_MAIN"], "year": "2024",
+                                                    "source_ref": "Sample 2024"}, job, job["log"].append, extract=fake_extract)
+        self.assertEqual(job["added"], 3, job)  # Q1, Q3 (answer from the key) and the paragraph
+        self.assertEqual(len(job["left"]), 2)  # Q2 has no answer, Q4's diagram is not in the paper
+        self.assertTrue(any("Q2" in l and "no answer" in l for l in job["left"]))
+        lib = sqlite3.connect(os.path.join(self.data, "library.db"))
+        self.assertEqual(lib.execute("SELECT answer FROM questions WHERE text LIKE '%three%'").fetchone()[0], "D")
+        self.assertEqual(lib.execute("SELECT DISTINCT year FROM questions").fetchall(), [(2024,)])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

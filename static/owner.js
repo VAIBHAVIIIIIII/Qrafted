@@ -272,15 +272,16 @@ function libraryCard(lib) {
       h('div', { class: 'table-wrap' }, h('table', {}, h('thead', {}, h('tr', {}, ['Subject'].concat(exams).map((t) => h('th', {}, t)))),
         h('tbody', {}, Object.entries(lib.by_subject).map(([subj, row]) => h('tr', {}, h('td', {}, subj),
           exams.map((e) => h('td', {}, row[e] || 0)))))))]
-    : [h('p', { class: 'muted' }, 'Empty. Add past-year questions one by one, or upload a CSV or JSON file.')];
+    : [h('p', { class: 'muted' }, 'Empty. Add past-year questions one by one, or upload a past paper PDF, an export zip, or a CSV or JSON file.')];
   const listBox = h('div');
   const card = h('div', { class: 'card', style: 'margin-top:1.5rem' },
     h('div', { class: 'row spread' }, h('h2', {}, 'PYQ library'),
       h('div', { class: 'row' },
         h('button', { class: 'btn primary', type: 'button', onclick: () => libAddDialog() }, 'Add a question'),
         h('button', { class: 'btn', type: 'button', onclick: () => libUploadDialog() }, 'Upload a file'))),
-    counts, listBox);
+    counts, h('div', { id: 'pyq-jobs' }), listBox);
   libraryList(listBox);
+  setTimeout(pollJobs, 0);
   return card;
 }
 
@@ -385,8 +386,8 @@ function libAddDialog() {
 }
 
 function libUploadDialog() {
-  const file = h('input', { type: 'file', accept: '.csv,.json,text/csv,application/json', required: true });
-  const subject = h('select', {}, h('option', { value: '' }, 'Given in the file'), SUBJECTS.map(([v, l]) => h('option', { value: v }, l)));
+  const file = h('input', { type: 'file', accept: '.pdf,.zip,.csv,.json,application/pdf,application/zip,text/csv,application/json', required: true });
+  const subject = h('select', {}, h('option', { value: '' }, 'Find it in the file (a full paper is split by subject)'), SUBJECTS.map(([v, l]) => h('option', { value: v }, l)));
   const exams = libExamPicker([]);
   const year = h('input', { type: 'number', min: 1978, max: 2100 });
   const shift = h('input', { type: 'text', placeholder: 'e.g. 27 Jan shift 1' });
@@ -399,25 +400,71 @@ function libUploadDialog() {
     err.textContent = ''; put(out);
     const f = file.files[0];
     if (!f) { err.textContent = 'Choose a file.'; return; }
+    const kind = (f.name.split('.').pop() || '').toLowerCase();
+    if (kind === 'pdf' && !exams.value().length) { err.textContent = 'Tick the exam this paper is from.'; return; }
     go.disabled = true; go.textContent = 'Uploading…';
     try {
-      const res = await api('POST', '/api/owner/library/upload', { filename: f.name, text: await f.text(), subject: subject.value,
-        exams: exams.value(), year: year.value, shift: shift.value, source_ref: ref.value });
-      put(out, h('p', { class: 'banner' }, `Added ${res.added}, already there ${res.duplicates}, refused ${res.errors.length}.`),
-        res.errors.length ? h('ul', { class: 'small' }, res.errors.slice(0, 50).map((e) => h('li', {}, `Row ${e.row}: ${e.error}`))) : null);
-      dlg.dataset.changed = '1';
+      if (kind === 'pdf' || kind === 'zip') {
+        const qs = new URLSearchParams({ exams: exams.value().join(','), year: year.value, ref: ref.value, shift: shift.value,
+          subject: subject.value, filename: f.name });
+        const res = await uploadFile(`/api/owner/library/${kind}?${qs}`, f);
+        if (kind === 'pdf') {
+          put(out, h('p', { class: 'banner' }, 'Uploaded. Gemini is reading the paper now; it takes a few minutes. '
+            + 'You can close this window: progress shows under "Papers being read" on this page.'));
+          dlg.dataset.changed = '1';
+          pollJobs();
+        } else {
+          put(out, h('p', { class: 'banner' }, `Added ${res.added}, already there ${res.duplicates}, refused ${res.errors.length}.`),
+            res.errors.length ? h('ul', { class: 'small' }, res.errors.slice(0, 50).map((e) => h('li', {}, `Question ${e.row}: ${e.error}`))) : null);
+          dlg.dataset.changed = '1';
+        }
+      } else {
+        const res = await api('POST', '/api/owner/library/upload', { filename: f.name, text: await f.text(), subject: subject.value,
+          exams: exams.value(), year: year.value, shift: shift.value, source_ref: ref.value });
+        put(out, h('p', { class: 'banner' }, `Added ${res.added}, already there ${res.duplicates}, refused ${res.errors.length}.`),
+          res.errors.length ? h('ul', { class: 'small' }, res.errors.slice(0, 50).map((e) => h('li', {}, `Row ${e.row}: ${e.error}`))) : null);
+        dlg.dataset.changed = '1';
+      }
     } catch (e) { err.textContent = e.message; }
     go.disabled = false; go.textContent = 'Upload';
   } },
-  h('p', { class: 'small muted' }, 'A CSV with the columns type, difficulty, question, option_a to option_d, answer, solution, topic '
-    + '(and optionally subject, exams, year, shift, source_ref), or a JSON list. The choices below fill rows that leave them empty. '
-    + 'Diagrams need the server tool (tools/library_load.py --figures) or "Add a question".'),
+  h('ul', { class: 'small muted' },
+    h('li', {}, h('strong', {}, 'PDF: '), 'an official past paper, ideally the one with answer keys. Gemini reads it and diagrams are taken from the paper. '
+      + 'Questions missing an answer or a diagram are listed for you to add by hand.'),
+    h('li', {}, h('strong', {}, 'Zip: '), 'the file a bank\'s "Export questions" gives, with its diagrams.'),
+    h('li', {}, h('strong', {}, 'CSV or JSON: '), 'columns type, difficulty, question, option_a to option_d, answer, solution, topic.')),
   field('File', file),
+  field('Exams', exams.el, 'Needed for a PDF. For a zip, leave empty to keep each bank\'s own exam.'),
   h('div', { class: 'grid2' }, field('Subject', subject), field('Year', year)),
-  field('Exams', exams.el),
   h('div', { class: 'grid2' }, field('Sitting', shift), field('Paper', ref)),
   err, out, go));
   dlg.addEventListener('close', () => { if (dlg.dataset.changed) reloadLibrary(); });
+}
+
+// PDFs being read in the background, newest first. The box refreshes itself while one is running.
+const JOB_LABEL = { running: 'Reading', done: 'Done', failed: 'Stopped with an error', stopped: 'Stopped' };
+let jobTimer = null;
+async function pollJobs() {
+  clearTimeout(jobTimer);
+  const box = document.getElementById('pyq-jobs');
+  let res;
+  try { res = await api('GET', '/api/owner/library/jobs'); } catch (e) { return; }
+  if (box) paintJobs(box, res.jobs);
+  const running = res.jobs.some((j) => j.status === 'running');
+  if (running) jobTimer = setTimeout(pollJobs, 5000);
+  else if (ostate.jobsRunning) { ostate.jobsRunning = false; reloadLibrary(); return; }
+  ostate.jobsRunning = running;
+}
+
+function paintJobs(box, jobs) {
+  if (!jobs.length) { put(box); return; }
+  put(box, h('h3', { style: 'margin-top:1.2rem' }, 'Papers being read'),
+    jobs.slice(0, 5).map((j) => h('details', { class: 'card', style: 'margin-top:.5rem', open: j.status === 'running' },
+      h('summary', {}, h('strong', {}, j.name), ' ', h('span', { class: 'chip ' + (j.status === 'done' ? 'fresh' : j.status === 'running' ? '' : 'warn') }, JOB_LABEL[j.status] || j.status),
+        h('span', { class: 'small muted' }, ` ${j.added} added, ${j.duplicates} already there, ${j.left.length} to add by hand`)),
+      h('div', { class: 'small', style: 'margin-top:.5rem' }, (j.log || []).slice(-6).map((l) => h('div', { class: 'muted' }, l))),
+      j.left.length ? h('div', { class: 'small', style: 'margin-top:.5rem' }, h('strong', {}, 'Add these by hand ("Add a question"):'),
+        h('ul', {}, j.left.slice(0, 80).map((l) => h('li', {}, l)))) : null)));
 }
 
 function libraryList(box) {

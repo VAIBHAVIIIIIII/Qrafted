@@ -125,8 +125,10 @@ The old files are left in place for you to move somewhere safe. Options: `--slug
   renewal.
 - **The owner's library screen.** At `/owner`, under "PYQ library": browse every library question (filter by
   subject, exam, year or text), "Add a question" (one at a time, with an optional diagram; the form stays open for
-  the next one), "Upload a file" (the CSV or JSON below, with the subject, exams, year and paper filling empty
-  columns), and tick questions to delete them (Select all, Select none, Delete selected). A library question that an
+  the next one), "Upload a file" (an official past-paper PDF, which Gemini reads in the background with the paper's diagrams,
+  listing what it could not complete under "Papers being read"; an "Export questions" zip from a bank; or the CSV or
+  JSON below; the subject, exams, year and paper fill what the file leaves out; a PDF needs GEMINI_API_KEY and
+  poppler-utils), and tick questions to delete them (Select all, Select none, Delete selected). A library question that an
   institute's paper already uses is kept, so old papers still open.
 - **Loading (platform owner).** `python3 tools/library_load.py --file pyq.csv --subject physics --exams JEE_MAIN
   --ref "JEE Main 2024" --year 2024 --shift "27 Jan shift 1" [--figures folder]`. Entries may name a
@@ -392,6 +394,8 @@ dialog and pick "Save as PDF". Formulas, numbering and page breaks are handled b
     ai.py           Gemini calls: difficulty tagging, topic picking (text only), reading PDF pages and photos
     syllabus.py     the master syllabus: parsing, data/syllabus.db, syncing institutes, topic matching
     library.py      the shared PYQ library: read-only attach, pools and usage per workspace, loading
+    library_import.py  past-paper PDFs and export zips uploaded on the owner page into the PYQ library
+    pdfparts.py     reading a past-paper PDF: page texts, subjects, page cuts, diagrams by question number
     syllabus/       the master syllabus files and SOURCES.md
     exams.py        exam schedule, sections, submission, assembly, reminders
     printing.py     the first-page template and logo for printed papers
