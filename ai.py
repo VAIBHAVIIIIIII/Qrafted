@@ -179,6 +179,7 @@ copy every complete question into structured data for a question bank.
 Rules:
 - Copy the question text faithfully. Write all mathematics in LaTeX between single dollar signs, for example
   $v = u + at$ or $\\frac{1}{2}mv^2$. Chemistry formulas and units go in LaTeX too when they need sub- or superscripts.
+  The same goes for every option, even a short one: write $\\sqrt{2}$, never \\sqrt{2} alone.
 - Skip headings, general instructions, page numbers, advertisements, and any question that is cut off at the
   edge of the page. Do not repeat a question.
 - type is one of: mcq_single (four options, exactly one correct), mcq_multi (four options, one or more correct),

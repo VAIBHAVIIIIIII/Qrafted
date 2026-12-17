@@ -111,10 +111,41 @@ function typeset(el) {
   try { window.renderMathInElement(el, { delimiters: MATH_DELIMS, throwOnError: false }); } catch (e) { /* show raw text */ }
 }
 
+// LaTeX typed or read without its $...$ (an option saved as \sqrt{2} or \frac{1}{\sqrt{2}}): KaTeX only renders
+// what sits between delimiters, so such text showed as code. Text with any delimiter is left as it is. When nothing
+// but maths is left (no word of three letters or more outside the commands), the whole text is one formula;
+// otherwise each piece with a command or a ^{...} / _{...} is wrapped on its own, joined with its neighbours.
+const BARE_TEX = /\\[a-zA-Z]+|[\^_]\{/;
+function wrapBareTex(str) {
+  if (!str || /\$|\\\(|\\\[/.test(str) || !BARE_TEX.test(str)) return str;
+  const words = str.replace(/\\[a-zA-Z]+/g, ' ').replace(/[^A-Za-z]+/g, ' ').trim().split(' ').filter((w) => w.length > 2);
+  if (!words.length) {
+    const lead = str.match(/^\s*/)[0], tail = str.match(/\s*$/)[0];
+    return lead + '$' + str.trim() + '$' + tail;
+  }
+  // split at spaces outside braces, so \frac{a + b}{2} stays one piece
+  const parts = [];
+  let depth = 0, cur = '';
+  for (const ch of str) {
+    if (ch === '{') depth++;
+    else if (ch === '}') depth = Math.max(0, depth - 1);
+    if (/\s/.test(ch) && depth === 0) { if (cur) parts.push(cur); parts.push(ch); cur = ''; } else cur += ch;
+  }
+  if (cur) parts.push(cur);
+  let out = '', run = '', gap = '';
+  const flush = () => { if (run) out += '$' + run + '$'; run = ''; };
+  for (const p of parts) {
+    if (/^\s$/.test(p)) { if (run) gap += p; else out += p; continue; }
+    if (BARE_TEX.test(p)) { run += (run ? gap : '') + p; gap = ''; } else { flush(); out += gap + p; gap = ''; }
+  }
+  flush();
+  return out + gap;
+}
+
 // Text that may contain LaTeX between $...$
 function mathText(text, tag = 'div', cls = '') {
   const el = h(tag, { class: ('math ' + cls).trim() });
-  el.textContent = text;
+  el.textContent = wrapBareTex(String(text == null ? '' : text));
   typeset(el);
   return el;
 }
