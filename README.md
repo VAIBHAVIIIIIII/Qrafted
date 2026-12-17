@@ -137,6 +137,12 @@ The old files are left in place for you to move somewhere safe. Options: `--slug
   sure about are refused). Paragraphs are loaded from JSON (see the tool's help). A question already in the library
   is not added again; the new exam is added to its list. `--summary` prints the counts, which the owner panel also
   shows.
+- **A folder of past papers (platform owner).** `sudo -u qrafted python3 /opt/qrafted/tools/library_pdfs.py
+  /path/to/folder --exams JEE_MAIN [--dry-run]` reads every PDF in the folder, one after another, with the same reader
+  as the PDF upload. Subject, year, date and shift come from each file name (morning = shift 1, evening = shift 2; a
+  name with no subject is a full paper). Copies are skipped. `--dry-run` writes `qrafted_plan.csv` in the folder to
+  check first; an edited plan is used as it is. Papers already read are remembered, so it can be stopped and run
+  again. Questions it cannot finish are listed in `left_to_add.txt`.
 
 ## Paper patterns
 
@@ -412,7 +418,7 @@ dialog and pick "Save as PDF". Formulas, numbering and page breaks are handled b
     static/         the screens (index.html, app.js, print.html, print.js, owner.html, owner.js, style.css),
                     the app files (manifest.webmanifest, sw.js, icons/)
     tools/          backup_export.py, import_questions.py, migrate_to_institutes.py, library_load.py,
-                    send_reminders.py, vapid_keys.py, backup.py, restore.py, export_institute.py
+                    library_pdfs.py, send_reminders.py, vapid_keys.py, backup.py, restore.py, export_institute.py
     deploy/         install.sh, Caddyfile, nginx.conf.example, systemd units, env.example
     docs/           PLAN.md (the build plan), DEPLOY.md, and one note per phase
     tests/          python3 -m unittest discover tests
