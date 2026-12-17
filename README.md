@@ -1,6 +1,6 @@
-# Qrafted
+<a href="https://github.com/VAIBHAVIIIIIII"><img src="sketch.svg" width="100%" alt="Qrafted — can we skip repeated questions? Back to Vaibhavi’s sketchbook"/></a>
 
-<img src="docs/project-banner.svg" alt="Qrafted project overview" width="100%"/>
+## Qrafted
 
 **What to explore first:** [Quick start](#run-it) · [Paper patterns](#paper-patterns) · [Generator rules](#the-rules-the-generator-follows) · [Deployment](#deploying)
 
