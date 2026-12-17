@@ -1,5 +1,15 @@
 # Qrafted
 
+<img src="docs/project-banner.svg" alt="Qrafted project overview" width="100%"/>
+
+**What to explore first:** [Quick start](#run-it) · [Paper patterns](#paper-patterns) · [Generator rules](#the-rules-the-generator-follows) · [Deployment](#deploying)
+
+| Paper creation | Question curation | Institute operations |
+| --- | --- | --- |
+| Topic and difficulty-aware generation, no-repeat rules, exam patterns | Teacher-owned banks, shared PYQ library and reviewed AI ingestion | Separate institute data, roles, backups and export |
+
+To run the existing test suite: `python3 -m unittest discover tests`. Install `pypdf` and `pillow` to exercise optional PDF/image paths.
+
 A web app for a JEE coaching institute. Each subject teacher keeps a private question bank for their
 batch, picks topics and a paper format, and Qrafted builds a balanced paper that avoids repeating
 questions. Phase 1: workspaces and logins, question bank, paper formats, generator with the no-repeat
