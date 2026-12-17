@@ -1,6 +1,7 @@
 """The owner's PYQ library screen: add one question, upload a file, browse, tick and delete."""
 import json
 import os
+import shutil
 import sqlite3
 import sys
 import unittest
@@ -149,6 +150,7 @@ class LibraryFileTests(ServerCase):
         self.assertIn(b"GEMINI_API_KEY", body)
         self.assertEqual(o.json("GET", "/api/owner/library/jobs")[1]["jobs"], [])
 
+    @unittest.skipUnless(shutil.which("pdfinfo"), "needs poppler-utils")
     def test_pdf_reading_loads_complete_questions(self):
         import library_import
         import syllabus

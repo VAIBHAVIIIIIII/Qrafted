@@ -56,6 +56,7 @@ class FolderTests(unittest.TestCase):
         with open(os.path.join(self.folder, name), "wb") as fh:
             fh.write(blank_pdf(pages))
 
+    @unittest.skipUnless(shutil.which("pdfinfo"), "needs poppler-utils")
     def test_plan_skips_copies_and_run_reads_each_paper_once(self):
         self.put("25-06 MORNING PHYSICS 2022.pdf", 2)
         self.put("25-06 MORNING PHYSICS 2022 (1).pdf", 2)       # the same file again
