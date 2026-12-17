@@ -457,3 +457,8 @@ tr.sec-off td:first-child { opacity: 1; }
 .pattern-total { font-weight: 700; margin-top: .6rem; }
 .switch-list { display: grid; gap: .55rem; }
 .switch-list label.check { gap: .6rem; }
+
+/* the owner's PYQ library list: a tick box beside each question */
+.q-pick { width: 1.2rem; height: 1.2rem; margin: 0 .2rem 0 0; accent-color: var(--accent, currentColor); cursor: pointer; }
+.lib-q { display: grid; grid-template-columns: auto 1fr; gap: .2rem .8rem; }
+.lib-q .q-pick { margin-top: .2rem; }

@@ -7,7 +7,11 @@ each request attaches the file read-only as the schema `lib`, papers point at li
 and the workspace's syllabus topics: a library question belongs to one master topic (syllabus.py) and lists the
 exams whose papers it comes from.
 """
+import base64
+import csv
 import hashlib
+import io
+import json
 import os
 import sqlite3
 import time
@@ -479,6 +483,163 @@ def summary(path=None):
                 "loaded_at": float(loaded[0]) if loaded else None}
     finally:
         conn.close()
+
+
+# ----------------------------------------------------------------------------------------------
+# The owner's library screen: browse, add one question, upload a file, delete
+# ----------------------------------------------------------------------------------------------
+
+def parse_entries(text, filename=""):
+    """Entries from a CSV or JSON file's text (see tools/library_load.py for the columns)."""
+    text = (text or "").lstrip("\ufeff")
+    if filename.lower().endswith(".json") or text.lstrip()[:1] in ("[", "{"):
+        try:
+            data = json.loads(text)
+        except ValueError as exc:
+            raise LibraryError(f"The JSON file could not be read: {exc}")
+        data = data.get("questions", []) if isinstance(data, dict) else data
+        if not isinstance(data, list) or not all(isinstance(e, dict) for e in data):
+            raise LibraryError("The JSON file must be a list of questions.")
+        return data
+    out = []
+    for row in csv.DictReader(io.StringIO(text)):
+        row = {(k or "").strip().lower(): (v or "").strip() for k, v in row.items() if k}
+        if any(row.values()):
+            out.append(row)
+    return out
+
+
+def figure_from_data(data_url):
+    """A picture sent from the owner's screen as a data URL or base64 text -> its stored file name."""
+    if not data_url:
+        return ""
+    raw = str(data_url).split(",", 1)[-1]
+    try:
+        data = base64.b64decode(raw, validate=False)
+    except (ValueError, TypeError):
+        raise LibraryError("The picture could not be read.")
+    if len(data) > 8 * 1024 * 1024:
+        raise LibraryError("The picture is larger than 8 MB.")
+    try:
+        return _store_figure(data)
+    except engine.EngineError as exc:
+        raise LibraryError(f"Picture: {exc}")
+
+
+def add_one(lconn, entry):
+    """One question typed on the owner's screen, with an optional picture (figure_data). Returns (how, id)."""
+    entry = dict(entry)
+    fig = figure_from_data(entry.pop("figure_data", ""))
+    sol = figure_from_data(entry.pop("solution_figure_data", ""))
+    entry.pop("figure", None)
+    entry.pop("solution_figure", None)
+    with lconn:
+        how, qid = add_question(lconn, entry, {})
+        if how == "added" and (fig or sol):
+            lconn.execute("UPDATE questions SET figure = ?, solution_figure = ? WHERE id = ?", (fig, sol, qid))
+        lconn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('loaded_at', ?)", (str(time.time()),))
+    return how, qid
+
+
+def owner_browse(lconn, subject=None, exam=None, q=None, year=None, limit=30, offset=0):
+    """Library questions for the owner's screen, newest first: {"questions": [...], "total"}."""
+    where, args = ["1 = 1"], []
+    if subject:
+        where.append("q.subject = ?")
+        args.append(subject)
+    if exam in EXAM_BITS:
+        where.append("(q.exam_mask & ?) != 0")
+        args.append(EXAM_BITS[exam])
+    if year:
+        where.append("q.year = ?")
+        args.append(int(year))
+    if q:
+        where.append("(q.text LIKE ? OR q.source_ref LIKE ?)")
+        args += ["%" + q.strip()[:100] + "%"] * 2
+    base = "FROM questions q LEFT JOIN passages p ON p.id = q.passage_id WHERE " + " AND ".join(where)
+    total = lconn.execute("SELECT COUNT(*) " + base, args).fetchone()[0]
+    rows = lconn.execute("SELECT q.*, p.text AS passage_text " + base + " ORDER BY q.id DESC LIMIT ? OFFSET ?",
+                         args + [int(limit), int(offset)]).fetchall()
+    master = syllabus.load()["topics"]
+    out = []
+    for r in rows:
+        item = to_json(r)
+        t = master.get(r["topic_key"]) or {}
+        item.update(subject=r["subject"], topic=t.get("name", r["topic_key"]), chapter=t.get("chapter", ""),
+                    passage_text=r["passage_text"] or "", figure_url=f"/api/owner/library/figures/q{r['id']}" if r["figure"] else None,
+                    solution_figure_url=f"/api/owner/library/figures/s{r['id']}" if col(r, "solution_figure") else None)
+        out.append(item)
+    return {"questions": out, "total": total}
+
+
+def ids_matching(lconn, subject=None, exam=None, q=None, year=None):
+    """Every id the owner's current filter shows (for Select all)."""
+    where, args = ["1 = 1"], []
+    if subject:
+        where.append("subject = ?")
+        args.append(subject)
+    if exam in EXAM_BITS:
+        where.append("(exam_mask & ?) != 0")
+        args.append(EXAM_BITS[exam])
+    if year:
+        where.append("year = ?")
+        args.append(int(year))
+    if q:
+        where.append("(text LIKE ? OR source_ref LIKE ?)")
+        args += ["%" + q.strip()[:100] + "%"] * 2
+    ids = [r[0] for r in lconn.execute("SELECT id FROM questions WHERE " + " AND ".join(where) + " ORDER BY id DESC", args)]
+    return ids
+
+
+def ids_in_papers(lib_qids, institute_paths):
+    """The library questions that some institute's paper uses (those are kept, so old papers still open)."""
+    wanted = set(lib_qids)
+    used = set()
+    if not wanted:
+        return used
+    for path in institute_paths:
+        try:
+            conn = sqlite3.connect("file:" + urllib.parse.quote(os.path.abspath(path)) + "?mode=ro", uri=True, timeout=10)
+        except sqlite3.Error:
+            continue
+        try:
+            ids = sorted(wanted - used)
+            for start in range(0, len(ids), 500):
+                chunk = ids[start:start + 500]
+                used.update(r[0] for r in conn.execute(
+                    "SELECT DISTINCT lib_qid FROM paper_items WHERE source_kind = 'library' AND lib_qid IN (%s)"
+                    % ",".join("?" * len(chunk)), chunk))
+        except sqlite3.Error:
+            pass
+        finally:
+            conn.close()
+    return used
+
+
+def delete_questions(lconn, lib_qids, institute_paths):
+    """Delete library questions that no institute's paper uses. A paragraph left with no questions goes too.
+    Returns {"deleted", "kept": [ids in papers]}."""
+    ids = sorted({int(i) for i in lib_qids})
+    if ids:
+        found = set()
+        for start in range(0, len(ids), 500):
+            chunk = ids[start:start + 500]
+            found.update(r[0] for r in lconn.execute("SELECT id FROM questions WHERE id IN (%s)" % ",".join("?" * len(chunk)), chunk))
+        ids = sorted(found)
+    kept = ids_in_papers(ids, institute_paths)
+    gone = [i for i in ids if i not in kept]
+    with lconn:
+        for start in range(0, len(gone), 500):
+            chunk = gone[start:start + 500]
+            lconn.execute("DELETE FROM questions WHERE id IN (%s)" % ",".join("?" * len(chunk)), chunk)
+        lconn.execute("DELETE FROM passages WHERE id NOT IN (SELECT passage_id FROM questions WHERE passage_id IS NOT NULL)")
+    return {"deleted": len(gone), "kept": sorted(kept)}
+
+
+def topics_for(subject):
+    """The syllabus topics of a subject, for the owner's add form."""
+    return [{"key": k, "name": t["name"], "chapter": t["chapter"], "exams": t["exams"]}
+            for k, t in sorted(syllabus.load()["topics"].items(), key=lambda kv: kv[1]["pos"]) if t["subject"] == subject]
 
 
 def to_json(row):

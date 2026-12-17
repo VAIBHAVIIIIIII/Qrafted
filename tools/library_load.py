@@ -19,8 +19,6 @@ A question already in the library (same subject and text) is not added twice; it
 Institutes read the file read-only and never get a copy. Back the file up with the rest of data/.
 """
 import argparse
-import csv
-import io
 import json
 import os
 import sys
@@ -32,17 +30,7 @@ import tenancy  # noqa: E402
 
 def read_entries(path):
     with open(path, encoding="utf-8-sig") as fh:
-        text = fh.read()
-    if path.lower().endswith(".json"):
-        data = json.loads(text)
-        return data.get("questions", []) if isinstance(data, dict) else data
-    reader = csv.DictReader(io.StringIO(text))
-    out = []
-    for row in reader:
-        row = {(k or "").strip().lower(): (v or "").strip() for k, v in row.items() if k}
-        if any(row.values()):
-            out.append(row)
-    return out
+        return library.parse_entries(fh.read(), path)
 
 
 def main(argv=None):

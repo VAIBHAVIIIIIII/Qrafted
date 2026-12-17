@@ -123,6 +123,11 @@ The old files are left in place for you to move somewhere safe. Options: `--slug
 - **Licence ends, library goes.** When the licence is read-only or locked, library questions are hidden in every
   paper (old ones included) behind a placeholder, with their answers, solutions and figures; they come back on
   renewal.
+- **The owner's library screen.** At `/owner`, under "PYQ library": browse every library question (filter by
+  subject, exam, year or text), "Add a question" (one at a time, with an optional diagram; the form stays open for
+  the next one), "Upload a file" (the CSV or JSON below, with the subject, exams, year and paper filling empty
+  columns), and tick questions to delete them (Select all, Select none, Delete selected). A library question that an
+  institute's paper already uses is kept, so old papers still open.
 - **Loading (platform owner).** `python3 tools/library_load.py --file pyq.csv --subject physics --exams JEE_MAIN
   --ref "JEE Main 2024" --year 2024 --shift "27 Jan shift 1" [--figures folder]`. Entries may name a
   `solution_figure`. CSV columns as for the bank import plus

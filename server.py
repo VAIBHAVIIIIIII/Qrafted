@@ -1163,6 +1163,137 @@ def owner_library(ctx):
     return library.summary()
 
 
+def _owner_lib_filters(ctx):
+    q = lambda k: (ctx.query.get(k, [""])[0] or "").strip()  # noqa: E731
+    subject = syllabus.master_subject(q("subject")) if q("subject") else None
+    year = q("year") if q("year").isdigit() else None
+    return {"subject": subject, "exam": q("exam") or None, "q": q("q") or None, "year": year}
+
+
+def _owner_lib(write=False):
+    if not write and not os.path.isfile(library.db_path()):
+        return None
+    return library.open_rw()
+
+
+def _institute_paths(ctx):
+    return [tenancy.db_path(r["slug"]) for r in ctx.conn.execute("SELECT slug FROM institutes")
+            if tenancy.exists(r["slug"])]
+
+
+@route("GET", r"/api/owner/library/questions", role="owner")
+def owner_library_questions(ctx):
+    f = _owner_lib_filters(ctx)
+    try:
+        limit = max(1, min(int(ctx.query.get("limit", ["30"])[0] or 30), 100))
+        offset = max(0, int(ctx.query.get("offset", ["0"])[0] or 0))
+    except ValueError:
+        raise ApiError(400, "limit and offset must be numbers.")
+    lconn = _owner_lib()
+    if not lconn:
+        return {"questions": [], "total": 0}
+    try:
+        if ctx.query.get("ids_only", [""])[0] == "1":
+            return {"ids": library.ids_matching(lconn, **f)}
+        return library.owner_browse(lconn, limit=limit, offset=offset, **f)
+    finally:
+        lconn.close()
+
+
+@route("GET", r"/api/owner/library/topics", role="owner")
+def owner_library_topics(ctx):
+    subject = syllabus.master_subject(ctx.query.get("subject", [""])[0])
+    if not subject:
+        raise ApiError(400, "Say the subject.")
+    return {"topics": library.topics_for(subject)}
+
+
+@route("POST", r"/api/owner/library/questions", role="owner")
+def owner_library_add(ctx):
+    lconn = _owner_lib(write=True)
+    try:
+        how, qid = library.add_one(lconn, ctx.body)
+    except library.LibraryError as exc:
+        raise ApiError(400, str(exc))
+    finally:
+        lconn.close()
+    return {"result": how, "id": qid}
+
+
+@route("POST", r"/api/owner/library/upload", role="owner")
+def owner_library_upload(ctx):
+    """{filename, text, subject, exams, year, source_ref, shift}: a CSV or JSON file read in the browser. The other
+    fields are the defaults for rows that leave them empty."""
+    text = ctx.body.get("text")
+    if not isinstance(text, str) or not text.strip():
+        raise ApiError(400, "The file is empty.")
+    try:
+        entries = library.parse_entries(text, str(ctx.body.get("filename") or ""))
+        defaults = {"subject": ctx.body.get("subject"), "exams": library.parse_exams(",".join(ctx.body.get("exams") or [])
+                                                                                     if isinstance(ctx.body.get("exams"), list) else ctx.body.get("exams")),
+                    "source_ref": ctx.body.get("source_ref") or "", "year": ctx.body.get("year"), "shift": ctx.body.get("shift") or ""}
+    except library.LibraryError as exc:
+        raise ApiError(400, str(exc))
+    if not entries:
+        raise ApiError(400, "No questions were found in the file.")
+    if len(entries) > 5000:
+        raise ApiError(400, "Upload at most 5000 questions at a time.")
+    lconn = _owner_lib(write=True)
+    try:
+        res = library.load_entries(lconn, entries, defaults)
+    finally:
+        lconn.close()
+    first = 1 if str(ctx.body.get("filename") or "").lower().endswith(".json") else 2
+    res["errors"] = [{"row": e["n"] + first - 1, "error": e["error"]} for e in res["errors"][:200]]
+    return res
+
+
+@route("POST", r"/api/owner/library/delete", role="owner")
+def owner_library_delete(ctx):
+    """{ids}: delete these library questions. Ones that an institute's paper uses are kept, so its papers still open."""
+    ids = ctx.body.get("ids")
+    if not isinstance(ids, list) or not ids or len(ids) > 20000:
+        raise ApiError(400, "Choose the questions to delete.")
+    try:
+        ids = [int(i) for i in ids]
+    except (TypeError, ValueError):
+        raise ApiError(400, "Questions are given by their ids.")
+    lconn = _owner_lib()
+    if not lconn:
+        return {"deleted": 0, "kept": []}
+    try:
+        return library.delete_questions(lconn, ids, _institute_paths(ctx))
+    finally:
+        lconn.close()
+
+
+@route("GET", r"/api/owner/library/figures/q(\d+)", role="owner")
+def owner_library_figure(ctx, num):
+    return _owner_library_figure("q", num)
+
+
+@route("GET", r"/api/owner/library/figures/s(\d+)", role="owner")
+def owner_library_solution_figure(ctx, num):
+    return _owner_library_figure("s", num)
+
+
+def _owner_library_figure(kind, num):
+    lconn = _owner_lib()
+    if not lconn:
+        raise ApiError(404, "Figure not found.")
+    try:
+        row = lconn.execute("SELECT * FROM questions WHERE id = ?", (int(num),)).fetchone()
+    finally:
+        lconn.close()
+    name = (library.col(row, "solution_figure") if kind == "s" else row["figure"]) if row else ""
+    path = library.figure_file(name) if name else None
+    if not path:
+        raise ApiError(404, "Figure not found.")
+    mime = "image/jpeg" if path.endswith(".jpg") else "image/png" if path.endswith(".png") else "image/webp"
+    with open(path, "rb") as fh:
+        return Raw(mime, fh.read(), "private, max-age=86400, immutable")
+
+
 @route("GET", r"/api/owner/institutes", role="owner")
 def owner_institutes(ctx):
     return {"institutes": [owner_institute_json(i) for i in control.list_institutes(ctx.conn)], "today": control.today_ist().isoformat()}

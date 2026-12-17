@@ -1,5 +1,6 @@
 'use strict';
-// The platform owner's screens: institutes, licences and usage. Nothing here can reach questions or papers.
+// The platform owner's screens: institutes, licences, usage and the shared PYQ library. Nothing here reaches an
+// institute's own questions or papers.
 const app = document.getElementById('app');
 const ostate = { owner: null, exams: [], access: [], institutes: [], today: '' };
 const STATE_LABEL = { active: 'Active', read_only: 'Read-only', locked: 'Locked' };
@@ -258,20 +259,263 @@ function viewList() {
     libraryCard(ostate.library)));
 }
 
-// What the shared PYQ library holds (counts only). It is loaded with tools/library_load.py on the server.
+// The shared PYQ library: what it holds, adding questions (one at a time or a CSV/JSON file), and deleting.
+const SUBJECTS = [['physics', 'Physics'], ['chemistry', 'Chemistry'], ['mathematics', 'Mathematics'], ['biology', 'Biology']];
+const libState = { filters: { subject: '', exam: '', q: '', year: '' }, picked: new Set() };
+
 function libraryCard(lib) {
-  if (!lib || !lib.exists) {
-    return h('div', { class: 'card', style: 'margin-top:1.5rem' }, h('h2', {}, 'PYQ library'),
-      h('p', { class: 'muted' }, 'Empty. Load past-year questions on the server with tools/library_load.py.'));
-  }
   const exams = ostate.exams.map((e) => e.code || e);
-  return h('div', { class: 'card table-wrap', style: 'margin-top:1.5rem' }, h('h2', {}, 'PYQ library'),
-    h('p', { class: 'muted' }, `${lib.questions} questions (${lib.paragraphs} paragraphs)` +
-      (lib.loaded_at ? `, last loaded ${new Date(lib.loaded_at * 1000).toLocaleDateString()}` : '') +
-      '. Institutes see the questions of their exams; a question can count for several exams.'),
-    h('table', {}, h('thead', {}, h('tr', {}, ['Subject'].concat(exams).map((t) => h('th', {}, t)))),
-      h('tbody', {}, Object.entries(lib.by_subject).map(([subj, row]) => h('tr', {}, h('td', {}, subj),
-        exams.map((e) => h('td', {}, row[e] || 0)))))));
+  const counts = lib && lib.exists
+    ? [h('p', { class: 'muted' }, `${lib.questions} questions (${lib.paragraphs} paragraphs)` +
+        (lib.loaded_at ? `, last changed ${new Date(lib.loaded_at * 1000).toLocaleDateString()}` : '') +
+        '. Institutes see the questions of their exams; a question can count for several exams.'),
+      h('div', { class: 'table-wrap' }, h('table', {}, h('thead', {}, h('tr', {}, ['Subject'].concat(exams).map((t) => h('th', {}, t)))),
+        h('tbody', {}, Object.entries(lib.by_subject).map(([subj, row]) => h('tr', {}, h('td', {}, subj),
+          exams.map((e) => h('td', {}, row[e] || 0)))))))]
+    : [h('p', { class: 'muted' }, 'Empty. Add past-year questions one by one, or upload a CSV or JSON file.')];
+  const listBox = h('div');
+  const card = h('div', { class: 'card', style: 'margin-top:1.5rem' },
+    h('div', { class: 'row spread' }, h('h2', {}, 'PYQ library'),
+      h('div', { class: 'row' },
+        h('button', { class: 'btn primary', type: 'button', onclick: () => libAddDialog() }, 'Add a question'),
+        h('button', { class: 'btn', type: 'button', onclick: () => libUploadDialog() }, 'Upload a file'))),
+    counts, listBox);
+  libraryList(listBox);
+  return card;
+}
+
+async function reloadLibrary() {
+  ostate.library = await api('GET', '/api/owner/library');
+  viewList();
+}
+
+function libExamPicker(selected) {
+  const boxes = ostate.exams.map((e) => {
+    const box = h('input', { type: 'checkbox', value: e.code });
+    box.checked = (selected || []).includes(e.code);
+    return { code: e.code, box, el: h('label', { class: 'row', style: 'gap:.35rem' }, box, e.name) };
+  });
+  return { el: h('div', { class: 'row' }, boxes.map((b) => b.el)), value: () => boxes.filter((b) => b.box.checked).map((b) => b.code) };
+}
+
+function readAsDataUrl(file) {
+  return new Promise((resolve, reject) => {
+    const r = new FileReader();
+    r.onload = () => resolve(r.result);
+    r.onerror = () => reject(new Error('The picture could not be read.'));
+    r.readAsDataURL(file);
+  });
+}
+
+function libAddDialog() {
+  const subject = h('select', {}, SUBJECTS.map(([v, l]) => h('option', { value: v }, l)));
+  const exams = libExamPicker(['JEE_MAIN']);
+  const topic = h('select', {});
+  async function fillTopics() {
+    const res = await api('GET', '/api/owner/library/topics?subject=' + subject.value).catch(() => ({ topics: [] }));
+    let chapter = null;
+    const opts = [h('option', { value: '' }, 'Match from the question text')];
+    let group = null;
+    res.topics.forEach((t) => {
+      if (t.chapter !== chapter) { chapter = t.chapter; group = h('optgroup', { label: t.chapter }); opts.push(group); }
+      group.append(h('option', { value: t.key }, t.name));
+    });
+    topic.replaceChildren(...opts);
+  }
+  subject.addEventListener('change', fillTopics);
+  fillTopics();
+  const qtype = h('select', {}, Object.entries(QTYPE).filter(([k]) => k !== 'subjective' && k !== 'assertion_reason').map(([k, l]) => h('option', { value: k }, l)));
+  const diff = h('select', {}, Object.entries(LEVEL).map(([k, l]) => h('option', { value: k }, l)));
+  diff.value = '2';
+  const text = h('textarea', { required: true, style: 'min-height:7rem', placeholder: 'The question. LaTeX between $...$ works.' });
+  const opt = 'ABCD'.split('').map((l) => h('input', { type: 'text', placeholder: 'Option ' + l }));
+  const optBox = h('div', { class: 'grid2' }, opt.map((o, i) => field('Option ' + 'ABCD'[i], o)));
+  const left = h('textarea', { placeholder: 'Column I, one row per line' });
+  const right = h('textarea', { placeholder: 'Column II, one row per line' });
+  const matrixBox = h('div', { class: 'grid2', hidden: true }, field('Column I', left), field('Column II', right));
+  const answer = h('input', { type: 'text', required: true });
+  const answerHint = h('div', { class: 'hint' });
+  const solution = h('textarea', { placeholder: 'Optional' });
+  const year = h('input', { type: 'number', min: 1978, max: 2100, value: String(new Date().getFullYear()) });
+  const shift = h('input', { type: 'text', placeholder: 'e.g. 27 Jan shift 1' });
+  const ref = h('input', { type: 'text', placeholder: 'e.g. JEE Main 2025, 22 Jan, shift 1' });
+  const pic = h('input', { type: 'file', accept: 'image/*' });
+  const err = h('div', { class: 'error', role: 'alert' });
+  const syncType = () => {
+    const t = qtype.value;
+    optBox.hidden = NO_OPTIONS.includes(t);
+    matrixBox.hidden = t !== 'matrix';
+    answerHint.textContent = t === 'mcq_single' ? 'One letter, e.g. B' : t === 'mcq_multi' ? 'Letters, e.g. A,C'
+      : t === 'matrix' ? MATRIX_HINT : t === 'assertion_reason' ? 'One letter, A to D' : 'The number, e.g. 12 or 2.5';
+  };
+  qtype.addEventListener('change', syncType);
+  syncType();
+  const addBtn = h('button', { class: 'btn primary', type: 'submit' }, 'Add to library');
+  const dlg = openDialog('Add a PYQ', h('form', { onsubmit: async (ev) => {
+    ev.preventDefault();
+    err.textContent = '';
+    addBtn.disabled = true;
+    try {
+      const body = { subject: subject.value, exams: exams.value().join(','), topic: topic.value, qtype: qtype.value,
+        difficulty: Number(diff.value), text: text.value, answer: answer.value, solution: solution.value,
+        year: year.value, shift: shift.value, source_ref: ref.value };
+      if (!NO_OPTIONS.includes(qtype.value)) opt.forEach((o, i) => { body['opt_' + 'abcd'[i]] = o.value; });
+      if (qtype.value === 'matrix') { body.left = splitLines(left.value); body.right = splitLines(right.value); }
+      if (pic.files[0]) body.figure_data = await readAsDataUrl(await shrinkPhoto(pic.files[0], 2000));
+      const res = await api('POST', '/api/owner/library/questions', body);
+      toast(res.result === 'added' ? 'Added to the PYQ library.' : 'Already in the library: its exam list was widened.');
+      text.value = ''; answer.value = ''; solution.value = ''; opt.forEach((o) => { o.value = ''; }); pic.value = '';
+      left.value = ''; right.value = '';
+      text.focus();
+      dlg.dataset.changed = '1';
+    } catch (e) { err.textContent = e.message; }
+    addBtn.disabled = false;
+  } },
+  h('p', { class: 'small muted' }, 'The form stays open after each question, so you can add a whole paper in a row.'),
+  h('div', { class: 'grid2' }, field('Subject', subject), field('Topic', topic)),
+  field('Exams it was asked in', exams.el),
+  h('div', { class: 'grid2' }, field('Type', qtype), field('Difficulty', diff)),
+  field('Question', text), optBox, matrixBox,
+  h('div', { class: 'grid2' }, field('Answer', answer), field('Year', year)), answerHint,
+  field('Solution', solution),
+  h('div', { class: 'grid2' }, field('Sitting', shift), field('Paper', ref)),
+  field('Diagram (optional)', pic),
+  err, addBtn));
+  dlg.addEventListener('close', () => { if (dlg.dataset.changed) reloadLibrary(); });
+}
+
+function libUploadDialog() {
+  const file = h('input', { type: 'file', accept: '.csv,.json,text/csv,application/json', required: true });
+  const subject = h('select', {}, h('option', { value: '' }, 'Given in the file'), SUBJECTS.map(([v, l]) => h('option', { value: v }, l)));
+  const exams = libExamPicker([]);
+  const year = h('input', { type: 'number', min: 1978, max: 2100 });
+  const shift = h('input', { type: 'text', placeholder: 'e.g. 27 Jan shift 1' });
+  const ref = h('input', { type: 'text', placeholder: 'e.g. JEE Main 2025, 22 Jan, shift 1' });
+  const err = h('div', { class: 'error', role: 'alert' });
+  const out = h('div');
+  const go = h('button', { class: 'btn primary', type: 'submit' }, 'Upload');
+  const dlg = openDialog('Upload PYQs', h('form', { onsubmit: async (ev) => {
+    ev.preventDefault();
+    err.textContent = ''; put(out);
+    const f = file.files[0];
+    if (!f) { err.textContent = 'Choose a file.'; return; }
+    go.disabled = true; go.textContent = 'Uploading…';
+    try {
+      const res = await api('POST', '/api/owner/library/upload', { filename: f.name, text: await f.text(), subject: subject.value,
+        exams: exams.value(), year: year.value, shift: shift.value, source_ref: ref.value });
+      put(out, h('p', { class: 'banner' }, `Added ${res.added}, already there ${res.duplicates}, refused ${res.errors.length}.`),
+        res.errors.length ? h('ul', { class: 'small' }, res.errors.slice(0, 50).map((e) => h('li', {}, `Row ${e.row}: ${e.error}`))) : null);
+      dlg.dataset.changed = '1';
+    } catch (e) { err.textContent = e.message; }
+    go.disabled = false; go.textContent = 'Upload';
+  } },
+  h('p', { class: 'small muted' }, 'A CSV with the columns type, difficulty, question, option_a to option_d, answer, solution, topic '
+    + '(and optionally subject, exams, year, shift, source_ref), or a JSON list. The choices below fill rows that leave them empty. '
+    + 'Diagrams need the server tool (tools/library_load.py --figures) or "Add a question".'),
+  field('File', file),
+  h('div', { class: 'grid2' }, field('Subject', subject), field('Year', year)),
+  field('Exams', exams.el),
+  h('div', { class: 'grid2' }, field('Sitting', shift), field('Paper', ref)),
+  err, out, go));
+  dlg.addEventListener('close', () => { if (dlg.dataset.changed) reloadLibrary(); });
+}
+
+function libraryList(box) {
+  const f = libState.filters;
+  const picked = libState.picked;
+  const list = h('div');
+  const count = h('span', { class: 'muted small' });
+  const info = h('span', { class: 'small muted' });
+  const more = h('button', { class: 'btn', type: 'button', hidden: true }, 'Show more');
+  const delBtn = h('button', { class: 'btn small danger', type: 'button', onclick: () => delSelected() }, 'Delete selected');
+  const boxes = new Map();
+  let offset = 0;
+  let asked = 0;
+  const paint = () => {
+    info.textContent = picked.size ? `${picked.size} selected` : 'None selected';
+    delBtn.disabled = !picked.size;
+    delBtn.textContent = picked.size ? `Delete ${picked.size} selected` : 'Delete selected';
+    boxes.forEach((b, id) => { b.checked = picked.has(id); });
+  };
+  const qs = (extra) => {
+    const p = new URLSearchParams(extra);
+    Object.entries(f).forEach(([k, v]) => { if (v) p.set(k, v); });
+    return p.toString();
+  };
+  async function load(reset) {
+    const mine = ++asked;
+    let res;
+    try { res = await api('GET', '/api/owner/library/questions?' + qs({ limit: 30, offset: reset ? 0 : offset })); } catch (e) { toast(e.message, true); return; }
+    if (mine !== asked) return;
+    if (reset) { offset = 0; list.replaceChildren(); boxes.clear(); }
+    res.questions.forEach((q) => list.append(libQuestion(q)));
+    offset += res.questions.length;
+    more.hidden = offset >= res.total;
+    count.textContent = `${res.total} question${res.total === 1 ? '' : 's'}`;
+    if (!res.total) list.replaceChildren(h('p', { class: 'muted' }, 'No questions match.'));
+    paint();
+  }
+  function libQuestion(q) {
+    const pick = h('input', { type: 'checkbox', class: 'q-pick', 'aria-label': 'Select this question' });
+    boxes.set(q.id, pick);
+    pick.checked = picked.has(q.id);
+    pick.addEventListener('change', () => { if (pick.checked) picked.add(q.id); else picked.delete(q.id); paint(); });
+    const letters = new Set(String(q.answer || '').split(','));
+    const answer = NO_OPTIONS.includes(q.qtype) ? h('div', { class: 'small' }, 'Answer: ' + (q.answer || '(none)'))
+      : h('ul', { class: 'opts' }, q.options.map((o, i) => h('li', { class: letters.has('ABCD'[i]) ? 'correct' : '' },
+        h('span', { class: 'opt-key' }, 'ABCD'[i] + '.'), mathText(o, 'span'))));
+    const body = [q.passage_text ? h('div', { class: 'small muted' }, 'Paragraph: ' + q.passage_text.slice(0, 160) + (q.passage_text.length > 160 ? '…' : '')) : null,
+        mathText(q.text, 'div', 'q-text'), q.qtype === 'matrix' ? matrixNode(q.left, q.right) : null,
+        q.figure_url ? h('img', { class: 'fig', src: q.figure_url, alt: 'Figure for this question', loading: 'lazy' }) : null];
+    return h('article', { class: 'q lib-q' }, pick, h('div', {},
+      h('div', { class: 'q-meta' }, h('span', { class: 'chip' }, q.subject), h('span', { class: 'chip' }, q.topic),
+        h('span', { class: 'chip' }, QTYPE[q.qtype] || q.qtype), h('span', { class: 'chip' }, LEVEL[q.difficulty]),
+        q.exams.map((e) => h('span', { class: 'chip fresh' }, e)),
+        q.year ? h('span', { class: 'chip' }, String(q.year)) : null,
+        q.source_ref || q.shift ? h('span', { class: 'small muted' }, [q.source_ref, q.shift].filter(Boolean).join(', ')) : null),
+      body, answer));
+  }
+  async function selectAll() {
+    try {
+      const res = await api('GET', '/api/owner/library/questions?' + qs({ ids_only: 1 }));
+      res.ids.forEach((id) => picked.add(id));
+      paint();
+      toast(`${res.ids.length} selected.`);
+    } catch (e) { toast(e.message, true); }
+  }
+  async function delSelected() {
+    const n = picked.size;
+    if (!n || !confirm(`Delete ${n} question${n === 1 ? '' : 's'} from the PYQ library? Questions already in an institute's paper are kept. This cannot be undone.`)) return;
+    try {
+      const res = await api('POST', '/api/owner/library/delete', { ids: [...picked] });
+      picked.clear();
+      toast(`${res.deleted} deleted.` + (res.kept.length ? ` ${res.kept.length} kept because institute papers use them.` : ''));
+      reloadLibrary();
+    } catch (e) { toast(e.message, true); }
+  }
+  more.onclick = () => load(false);
+  let timer;
+  const search = h('input', { type: 'search', placeholder: 'Search text or paper', value: f.q, 'aria-label': 'Search',
+    oninput: (e) => { clearTimeout(timer); timer = setTimeout(() => { f.q = e.target.value.trim(); load(true); }, 250); } });
+  const selectOf = (key, options, label) => {
+    const el = h('select', { 'aria-label': label, onchange: (e) => { f[key] = e.target.value; load(true); } }, options.map(([v, l]) => h('option', { value: v }, l)));
+    el.value = f[key];
+    return el;
+  };
+  const yearIn = h('input', { type: 'number', min: 1978, max: 2100, placeholder: 'Year', value: f.year, style: 'width:6rem', 'aria-label': 'Year',
+    onchange: (e) => { f.year = e.target.value; load(true); } });
+  put(box,
+    h('h3', { style: 'margin-top:1.2rem' }, 'Questions'),
+    h('div', { class: 'row', style: 'margin:.6rem 0' },
+      selectOf('subject', [['', 'All subjects']].concat(SUBJECTS), 'Subject'),
+      selectOf('exam', [['', 'All exams']].concat(ostate.exams.map((e) => [e.code, e.name])), 'Exam'),
+      yearIn, h('div', { class: 'grow' }, search), count),
+    h('div', { class: 'row select-bar' },
+      h('button', { class: 'btn small', type: 'button', onclick: selectAll, title: 'Every question the filters show' }, 'Select all'),
+      h('button', { class: 'btn small', type: 'button', onclick: () => { picked.clear(); paint(); } }, 'Select none'),
+      info, h('span', { class: 'grow' }), delBtn),
+    list, h('div', { style: 'margin-top:1rem' }, more));
+  load(true);
 }
 
 async function render() {
