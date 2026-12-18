@@ -326,6 +326,19 @@ def check_password(password, salt, expected):
     return hmac.compare_digest(hash_password(password, salt)[1], expected)
 
 
+def token_hash(token):
+    """What a sign-in table keeps for a session token: its SHA-256, so a copy of the database opens no session."""
+    return hashlib.sha256(str(token).encode("utf-8")).hexdigest()
+
+
+def hash_session_tokens(conn, table):
+    """Swap any session token still kept as plain text (from before Dec 2026) for its SHA-256, so the people signed
+    in stay signed in. A stored hash is 64 hex characters; a plain token (token_urlsafe(32)) is 43."""
+    rows = conn.execute(f"SELECT rowid, token FROM {table} WHERE length(token) != 64").fetchall()
+    for r in rows:
+        conn.execute(f"UPDATE {table} SET token = ? WHERE rowid = ?", (token_hash(r[1]), r[0]))
+
+
 def create_user(conn, username, name, password, role):
     salt, digest = hash_password(password)
     cur = conn.execute(
@@ -410,6 +423,8 @@ def migrate(conn):
     # phase 7: sessions started by a remembered device end when the device is signed out
     if "device_id" not in {row["name"] for row in conn.execute("PRAGMA table_info(sessions)")}:
         conn.execute("ALTER TABLE sessions ADD COLUMN device_id INTEGER")
+    # Dec 2026: session tokens are kept as SHA-256 hashes
+    hash_session_tokens(conn, "sessions")
     # phase 6: an exam's own duration for the first page
     if "layout" not in {row["name"] for row in conn.execute("PRAGMA table_info(exams)")}:
         # the exam's pattern preset and the sections that are on: {"preset": 0, "on": [0, 1, 2]} (empty: as is)

@@ -112,6 +112,7 @@ def connect():
 
 def init(conn):
     conn.executescript(SCHEMA)
+    db.hash_session_tokens(conn, "owner_sessions")  # Dec 2026: kept as SHA-256 hashes
     if "access" not in {r[1] for r in conn.execute("PRAGMA table_info(licences)")}:
         # licences from before packages keep everything they had: Full access
         conn.execute("ALTER TABLE licences ADD COLUMN access TEXT NOT NULL DEFAULT 'full'")
@@ -386,13 +387,15 @@ def owner_login(conn, username, password):
         return None
     token = secrets.token_urlsafe(32)
     conn.execute("DELETE FROM owner_sessions WHERE created_at < ?", (time.time() - OWNER_SESSION_TTL,))
-    conn.execute("INSERT INTO owner_sessions (token, owner_id, created_at) VALUES (?, ?, ?)", (token, row["id"], time.time()))
+    conn.execute("INSERT INTO owner_sessions (token, owner_id, created_at) VALUES (?, ?, ?)",
+                 (db.token_hash(token), row["id"], time.time()))
     return token, {"id": row["id"], "username": row["username"], "name": row["name"], "role": "owner"}
 
 
 def owner_from_token(conn, token):
     if not token:
         return None
+    token = db.token_hash(token)
     row = conn.execute("SELECT o.id, o.username, o.name, s.created_at FROM owner_sessions s JOIN owners o ON o.id = s.owner_id "
                        "WHERE s.token = ?", (token,)).fetchone()
     if not row:

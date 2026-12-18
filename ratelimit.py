@@ -13,12 +13,18 @@ from collections import deque
 
 DEFAULTS = {
     "login_ip": (20, 300),       # sign-in attempts from one address in 5 minutes
-    "login_user": (10, 900),     # sign-in attempts for one institute and username in 15 minutes
+    # sign-in attempts for one institute and username from one address in 15 minutes. Counted per address, so
+    # someone typing wrong passwords on purpose blocks only their own address, not the real person's sign-in.
+    "login_user": (10, 900),
+    # wrong passwords for one institute and username from all addresses in 15 minutes: past this, every sign-in for
+    # that username is slowed down (SLOW_SECONDS) instead of blocked, so guessing from many addresses stays slow
+    "login_user_fail": (30, 900),
     "owner_login_ip": (10, 900),  # the owner panel's sign-in
     "upload_ip": (60, 60),       # uploads and AI calls
     "api_ip": (600, 60),         # every API request
 }
 MAX_KEYS = 50_000  # memory bound: the oldest keys go first
+SLOW_SECONDS = 3  # the wait added to each sign-in for a username that has had too many wrong passwords
 
 
 class Limited(Exception):
@@ -63,6 +69,33 @@ class Limiter:
             if len(q) >= limit:
                 raise Limited(q[0] + window - now)
             q.append(now)
+
+    def over(self, rule, key, now=None):
+        """True when the rule's limit is used up for this key. Counts nothing."""
+        if not self.enabled():
+            return False
+        limit, window = _rule(rule)
+        now = time.monotonic() if now is None else now
+        with self._lock:
+            q = self._hits.get((rule, key))
+            return bool(q) and sum(1 for t in q if t > now - window) >= limit
+
+    def note(self, rule, key, now=None):
+        """Count one event for this key without ever refusing it."""
+        if not self.enabled():
+            return
+        limit, window = _rule(rule)
+        now = time.monotonic() if now is None else now
+        with self._lock:
+            q = self._hits.get((rule, key))
+            if q is None:
+                if len(self._hits) >= MAX_KEYS:
+                    self._prune(now)
+                q = self._hits[(rule, key)] = deque()
+            while q and q[0] <= now - window:
+                q.popleft()
+            if len(q) < limit * 4:  # enough to know it is over the limit; bounded memory
+                q.append(now)
 
     def _prune(self, now):
         longest = max(w for _l, w in (_rule(r) for r in DEFAULTS))

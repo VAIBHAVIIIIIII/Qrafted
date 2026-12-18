@@ -272,8 +272,11 @@ def host_institute(host):
 
 
 def current_user(conn, token):
+    """The signed-in person for a session cookie's token. The table keeps only the token's SHA-256, and the user's
+    "token" here is that hash (it is only used to end this session)."""
     if not token:
         return None
+    token = db.token_hash(token)
     row = conn.execute(
         "SELECT u.id, u.username, u.name, u.role, s.created_at, s.device_id FROM sessions s JOIN users u ON u.id = s.user_id "
         "WHERE s.token = ?", (token,)).fetchone()
@@ -294,8 +297,8 @@ def resume_device(conn, device):
     row, new_secret = found
     token = secrets.token_urlsafe(32)
     conn.execute("INSERT INTO sessions (token, user_id, created_at, device_id) VALUES (?, ?, ?, ?)",
-                 (token, row["user_id"], time.time(), row["id"]))
-    user = {"id": row["user_id"], "username": row["username"], "name": row["name"], "role": row["role"], "token": token,
+                 (db.token_hash(token), row["user_id"], time.time(), row["id"]))
+    user = {"id": row["user_id"], "username": row["username"], "name": row["name"], "role": row["role"], "token": db.token_hash(token),
             "device_id": row["id"]}
     return user, token, new_secret
 
@@ -371,9 +374,13 @@ def api_me(ctx):
 def api_login(ctx):
     username, password = str(ctx.body.get("username", "")).strip(), str(ctx.body.get("password", ""))
     ratelimit.LIMITER.hit("login_ip", ctx.ip)  # counted before the password is checked: guessing is slowed either way
-    ratelimit.LIMITER.hit("login_user", (ctx.institute["slug"] if ctx.institute else "", username.lower()))
+    who = (ctx.institute["slug"] if ctx.institute else "", username.lower())
+    ratelimit.LIMITER.hit("login_user", who + (ctx.ip,))  # blocks only this address, so nobody can lock others out
+    if ratelimit.LIMITER.over("login_user_fail", who):  # many wrong passwords from many addresses: slow, never blocked
+        time.sleep(ratelimit.SLOW_SECONDS)
     row = ctx.conn.execute("SELECT * FROM users WHERE username = ?", (username,)).fetchone() if ctx.conn else None
     if not row or not db.check_password(password, row["pw_salt"], row["pw_hash"]):
+        ratelimit.LIMITER.note("login_user_fail", who)
         time.sleep(0.4)
         raise ApiError(401, "Wrong institute code, username or password.")
     token = secrets.token_urlsafe(32)
@@ -383,7 +390,7 @@ def api_login(ctx):
         device_id, secret = devices.create(ctx.conn, row["id"], ctx.user_agent)
         ctx.device_cookie = ("set", f"{ctx.institute['slug']}.{device_id}.{secret}")
     ctx.conn.execute("INSERT INTO sessions (token, user_id, created_at, device_id) VALUES (?, ?, ?, ?)",
-                     (token, row["id"], time.time(), device_id))
+                     (db.token_hash(token), row["id"], time.time(), device_id))
     ctx.cookie = ("set", ctx.institute["slug"] + "." + token)
     return {"user": {"id": row["id"], "username": row["username"], "name": row["name"], "role": row["role"]},
             "institute": institute_json(ctx.institute), "licence": licence_json(ctx.institute)}
@@ -1412,13 +1419,15 @@ def owner_reset_admin(ctx, slug):
 # HTTP plumbing
 # ----------------------------------------------------------------------------------------------
 
-CSP = ("default-src 'self'; script-src 'self' https://cdn.jsdelivr.net; "
-       "style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net https://fonts.googleapis.com; "
-       "font-src 'self' https://cdn.jsdelivr.net https://fonts.gstatic.com data:; img-src 'self' data: blob:; "
+# KaTeX is served from static/vendor/katex, so no outside script may run
+CSP = ("default-src 'self'; script-src 'self'; "
+       "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
+       "font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: blob:; "
        "worker-src 'self'; manifest-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
 
 
 mimetypes.add_type("application/manifest+json", ".webmanifest")
+mimetypes.add_type("font/woff2", ".woff2")
 UPLOAD_USAGE = {"ai_drafts", "ai_reads", "topic_sorts"}  # routes that call Gemini share the upload limit
 SHELL_FILES = ("index.html", "app.js", "common.js", "style.css", "icon.svg", "mosaic.svg", "manifest.webmanifest",
                "icons/icon-192.png", "icons/icon-512.png", "icons/maskable-512.png", "icons/apple-touch-icon.png")

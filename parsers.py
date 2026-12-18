@@ -606,15 +606,20 @@ class _Numbering:
         return re.sub(r"%(\d)", sub, text) + " "
 
 
+DOCX_MAX_UNPACKED = 200 * 1024 * 1024
+
+
 def read_docx(data):
     """{"lines": [...]} from a .docx: paragraphs (with list numbers and equations as LaTeX), table cells, pictures."""
     try:
         z = zipfile.ZipFile(io.BytesIO(data))
+        # checked before anything is unpacked: a small crafted file can claim to unpack to gigabytes. Python's zip
+        # reader stops at each part's stated size, so a part that lies about its size cannot get past this either.
+        if sum(i.file_size for i in z.infolist()) > DOCX_MAX_UNPACKED:
+            raise DocxError("This Word file is too large once unpacked.")
         doc = z.read("word/document.xml")
     except (zipfile.BadZipFile, KeyError):
         raise DocxError("This is not a Word .docx file. Save it as .docx (Word 2007 or later) and upload it again.")
-    if sum(i.file_size for i in z.infolist()) > 200 * 1024 * 1024:
-        raise DocxError("This Word file is too large once unpacked.")
     rels = {}
     try:
         for rel in ET.fromstring(z.read("word/_rels/document.xml.rels")):

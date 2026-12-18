@@ -249,10 +249,10 @@ class RateLimitTests(ServerCase):
         c = self.client()
         wrong = {"institute": "alpha", "username": "teacher", "password": "wrong-pass"}
         codes = [c.request("POST", "/api/login", wrong, headers={"X-Forwarded-For": "198.51.100.7"})[0] for _ in range(5)]
-        self.assertEqual(codes, [401, 401, 401, 401, 429])  # this username: 4 tries
-        # even the right password waits now, from anywhere
+        self.assertEqual(codes, [401, 401, 401, 401, 429])  # this username from this address: 4 tries
+        # the real person at another address can still sign in: wrong passwords can't lock an account
         right = dict(wrong, password=PASSWORD)
-        self.assertEqual(c.request("POST", "/api/login", right, headers={"X-Forwarded-For": "198.51.100.8"})[0], 429)
+        self.assertEqual(c.request("POST", "/api/login", right, headers={"X-Forwarded-For": "198.51.100.8"})[0], 200)
         # another username from the same address: the address's own limit (6) comes next
         other = dict(wrong, username="admin")
         codes = [c.request("POST", "/api/login", other, headers={"X-Forwarded-For": "198.51.100.7"})[0] for _ in range(3)]

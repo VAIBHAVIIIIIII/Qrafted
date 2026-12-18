@@ -158,7 +158,8 @@ requests. Please wait N seconds and try again."
 | Limit | Default | Setting |
 | --- | --- | --- |
 | Sign-in attempts per address | 20 in 5 minutes | `QRAFTED_RATE_LOGIN_IP` |
-| Sign-in attempts per institute and username, from anywhere | 10 in 15 minutes | `QRAFTED_RATE_LOGIN_USER` |
+| Sign-in attempts per institute and username, from one address | 10 in 15 minutes | `QRAFTED_RATE_LOGIN_USER` |
+| Wrong passwords per institute and username, from anywhere, before each sign-in for it waits 3 seconds (never blocked) | 30 in 15 minutes | `QRAFTED_RATE_LOGIN_USER_FAIL` |
 | Owner panel sign-ins per address | 10 in 15 minutes | `QRAFTED_RATE_OWNER_LOGIN_IP` |
 | Uploads and AI calls per address | 60 a minute | `QRAFTED_RATE_UPLOAD_IP` |
 | All API requests per address | 600 a minute | `QRAFTED_RATE_API_IP` |
