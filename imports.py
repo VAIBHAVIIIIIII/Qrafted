@@ -1581,3 +1581,60 @@ def purge_old(conn, days=PURGE_DAYS):
     """Remove uploads older than `days` (files and staged rows). Saved questions are untouched."""
     for r in conn.execute("SELECT id FROM import_batches WHERE created_at < ?", (time.time() - days * 86400,)).fetchall():
         discard_batch(conn, r["id"])
+
+
+# ----------------------------------------------------------------------------------------------
+# Save clean for many uploads at once (the Uploads page)
+# ----------------------------------------------------------------------------------------------
+
+NO_OPTION_TYPES = ("integer", "numerical", "matrix", "subjective")
+
+
+def review_concerns(item, routed=False):
+    """Why a staged single question needs a person: the same rules as the review screen's reviewConcerns (app.js)
+    on the question as it was read. No reasons = clean: nothing for a person to check."""
+    out = []
+    text = str(item.get("text") or "").replace(DIAGRAM_MARK, "").strip()
+    if not text:
+        out.append("no question text")
+    if not item.get("topic_id"):
+        out.append("no topic")
+    elif item.get("topic_unsorted") or item.get("topic_how") in ("nearby", "closest"):
+        out.append("topic guessed")
+    if routed and not item.get("ws_id"):
+        out.append("no subject")
+    if item.get("needs_crop") or (not item.get("figure_id") and item.get("has_figure")):
+        out.append("diagram to crop")
+    if (item.get("auto_crop") or {}).get("check"):
+        out.append("AI crop to check")
+    qtype = item.get("qtype")
+    if qtype not in NO_OPTION_TYPES and sum(1 for o in (item.get("options") or []) if str(o or "").strip()) < 4:
+        out.append("options missing")
+    if qtype == "matrix" and (not item.get("left") or not item.get("right")):
+        out.append("matching lists missing")
+    if not str(item.get("answer") or "").strip():
+        out.append("no answer")
+    elif item.get("answer_from") == "ai":
+        out.append("answer worked out by AI")
+    if item.get("passage_key"):
+        out.append("paragraph")  # a paragraph is saved together with its questions, on the review screen
+    return out
+
+
+def clean_items(conn, batch_id):
+    """(items to save, how many need a look) for an upload: its pending single questions with nothing to check,
+    shaped as the review screen sends them to save_items."""
+    d = batch_detail(conn, batch_id)
+    routed = len(d.get("route") or []) > 1
+    keep, look = [], 0
+    for it in d["items"]:
+        if review_concerns(it, routed):
+            look += 1
+            continue
+        keep.append({"id": it["id"], "topic_id": it.get("topic_id"), "ws_id": it.get("ws_id"), "qtype": it.get("qtype"),
+                     "difficulty": int(it.get("difficulty") or 1), "difficulty_ai": bool(it.get("difficulty_ai")),
+                     "text": it.get("text"), "options": it.get("options"), "left": it.get("left"), "right": it.get("right"),
+                     "answer": it.get("answer"), "solution": it.get("solution"), "figure_id": it.get("figure_id"),
+                     "solution_figure_id": it.get("solution_figure_id"), "solution_ai": it.get("solution_ai"),
+                     "material": it.get("material", ""), "level": it.get("level", 0), "topics": it.get("topics")})
+    return keep, look

@@ -725,6 +725,7 @@ async function render() {
     if (parts[0] === 'add') return await viewSection('add', parts[1] ? Number(parts[1]) : null, parts[2] === 'review' ? parts[3] : parts[2] === 'all' ? 'all' : null);
     if (parts[0] === 'papers') return await viewAllPapers(parts[1] ? Number(parts[1]) : null);
     if (parts[0] === 'banks') return await viewBanks();
+    if (parts[0] === 'uploads') return await viewUploads();
     return viewHome();
   } catch (e) {
     if (e.code === 'locked') { state.user = null; state.locked = e.message; return viewLogin(); }
@@ -891,6 +892,7 @@ async function adminHome() {
   const scope = u.head ? 'Head admin, all exams' : `${(u.exam_admin || []).map((e) => EXAM_SHORT[e] || e).join(', ')} admin`;
   mount(shell(h('div', { class: 'home stack' },
     h('div', {}, h('h1', {}, 'Hello, ' + (u.name || '').split(/\s+/)[0]), h('div', { class: 'muted' }, scope)),
+    state.institute && state.institute.pyq_desk && u.head ? deskCard() : null,
     h('div', { class: 'tiles' }, tile(week.length, 'exams this week'), tile(notFinal, 'subjects not final yet', true),
       tile(papersReview, 'papers to review', true), tile(questionsReview, 'questions to review', true)),
     nextPaperCard(own.sections),
@@ -1083,7 +1085,8 @@ function workLinks(at) {
   const toReview = banks.filter((w) => can(w, 'review_papers')).reduce((n, w) => n + (w.papers_review || 0), 0);
   return [banks.some((w) => can(w, 'generate')) ? navLink('#/make', 'Make a paper', 'paper', at('make')) : null,
     banks.length ? navLink('#/papers', 'Papers', 'papers', at('papers'), toReview) : null,
-    banks.some((w) => can(w, 'questions')) ? navLink('#/add', 'Add questions', 'plus', at('add')) : null];
+    banks.some((w) => can(w, 'questions')) ? navLink('#/add', 'Add questions', 'plus', at('add')) : null,
+    banks.some((w) => can(w, 'questions')) ? navLink('#/uploads', 'Uploads', 'list', at('uploads')) : null];
 }
 
 const SECTIONS = {
@@ -1531,10 +1534,10 @@ async function tabBank(ws, body, extra) {
   const tagBtn = h('button', { class: 'btn small', type: 'button', onclick: tagAll, hidden: !can(ws, 'questions'),
     disabled: !(stats.ai && stats.ai.enabled),
     title: stats.ai && stats.ai.enabled ? 'Ask AI to tag the questions it has not tagged yet'
-      : 'Set GEMINI_API_KEY on the server to turn on AI tagging' },
+      : 'AI tagging is not switched on for this site yet' },
   'Fill missing difficulties' + (stats.untagged ? ` (${stats.untagged})` : ''));
   const aiNote = stats.ai && stats.ai.enabled ? null
-    : h('span', { class: 'small muted' }, 'AI tagging is off: set GEMINI_API_KEY.');
+    : h('span', { class: 'small muted' }, 'AI tagging is not switched on for this site yet.');
 
   const sel = (key, options, label) => h('select', { 'aria-label': label || key, value: filters[key], onchange: (e) => { filters[key] = e.target.value; load(true); } },
     options.map(([v, l]) => h('option', { value: v }, l)));
@@ -2296,7 +2299,7 @@ async function tabAdd(ws, body, all) {
         h('label', {}, 'Which topic are these questions from?'), topicSel, topicHint)),
     h('p', { class: 'hint add-honest' }, 'Answers and solutions are copied only when the page prints them. Qrafted never makes them up; you can ask for a drafted solution on a question if you want one.'));
   const aiNote = aiOn ? null : h('div', { class: 'banner', style: 'margin-bottom:1rem' },
-    'Reading photos needs the AI key (GEMINI_API_KEY on the server).');
+    'Reading with AI is not switched on for this site yet. Please ask Qrafted to turn it on.');
 
   function paintPdf(box) {
     const src = sourceFields(ws);
@@ -2324,7 +2327,7 @@ async function tabAdd(ws, body, all) {
           new Blob([bytes], { type: kind === 'pdf' ? 'application/pdf' : 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' }));
         if (info.reader === 'ai') {
           if (!aiOn) {
-            toast('This file needs the AI key to be read. The upload is kept under Unfinished uploads.', true);
+            toast('Reading with AI is not switched on for this site yet, so we cannot read this file. The upload is kept under Unfinished uploads.', true);
             go.disabled = false;
             return render();
           }
@@ -2439,15 +2442,54 @@ async function tabAdd(ws, body, all) {
       field('Export file (.zip)', file), h('div', {}, go), out));
   }
 
+  // Many past papers at once: each PDF (or each PDF in a .zip) becomes its own upload, marked as a past paper with
+  // the year, date and shift from its file name, and the server reads them one after another. The Uploads page
+  // follows them all and saves every clean question in one press.
+  function paintBulk(box) {
+    const file = h('input', { type: 'file', multiple: true, accept: 'application/pdf,.pdf,application/zip,.zip' });
+    const list = h('div', { class: 'stack', style: 'gap:.4rem' });
+    const go = h('button', { class: 'btn primary', type: 'button', onclick: async () => {
+      const files = [...file.files];
+      if (!files.length) return toast('Choose the PDFs, or one .zip of PDFs, first.', true);
+      if (!aiOn) return toast('Reading with AI is not switched on for this site yet. Please ask Qrafted to turn it on.', true);
+      go.disabled = true;
+      list.replaceChildren();
+      let made = 0;
+      for (const f of files) {
+        const row = h('div', { class: 'row small' }, h('strong', {}, f.name), h('span', { class: 'muted' }, ' uploading\u2026'));
+        list.append(row);
+        try {
+          const url = `/api/ws/${ws.id}/imports/bulk?name=${encodeURIComponent(f.name || 'paper.pdf')}${all ? '&all=1' : ''}`;
+          const r = await uploadFile(url, f);
+          made += r.uploads.length;
+          row.replaceChildren(h('strong', {}, f.name), ' ',
+            ...r.uploads.map((u) => chip((u.source_ref || u.name) + (u.check.includes('no year') ? ' (no year in the name)' : ''), u.check.length ? 'warn tiny' : 'tiny')),
+            ...r.skipped.map((x) => h('span', { class: 'error' }, ` ${x.name}: ${x.why}.`)));
+        } catch (e) { row.replaceChildren(h('strong', {}, f.name), h('span', { class: 'error' }, ' ' + e.message)); }
+      }
+      go.disabled = false;
+      if (made) {
+        list.append(h('div', { class: 'banner' }, `${made} paper${made === 1 ? '' : 's'} queued. They are read one after another on the server; you can close this page.`,
+          ' ', h('a', { class: 'btn small primary', href: '#/uploads' }, 'Follow them on Uploads')));
+      }
+    } }, 'Upload and read them');
+    box.append(h('div', { class: 'card stack' }, h('h2', {}, 'Many past papers at once'),
+      h('p', { class: 'muted' }, 'Pick as many PDFs as you like, or one .zip of PDFs (up to 40 MB). Each paper is marked as a past paper, '
+        + 'with the year, date and shift taken from its file name (for example "JEE Main 2024 05-04 Shift 2.pdf"). '
+        + (all ? 'Each question goes to its own subject\'s bank. ' : '') + 'You review them on the Uploads page.'),
+      field('Past papers (PDF or .zip)', file), h('div', {}, go), list));
+  }
+
   const choices = [
     ['pdf', 'Upload a PDF or Word file', all ? 'A full paper, typed or scanned' : 'Papers, chapters, a book, typed or scanned', paintPdf],
+    ['bulk', 'Many past papers at once', 'Several PDFs or a .zip, read one after another', paintBulk],
     ['photo', 'Capture a photo', 'Camera or pictures of pages', paintPhoto],
     ['csv', 'Import a CSV', 'A sheet you already have', paintCsv],
     ['one', 'Type one question', 'Single, multiple, numerical or matrix match', paintOne],
     ['para', 'Type a paragraph', 'A comprehension passage with its questions', paintPara],
     ['restore', 'Import an export file', 'The .zip from "Export questions"', paintRestore],
   ];
-  if (all) choices.splice(2);  // all subjects: a file or photos of a full paper; the rest are made in one subject's bank
+  if (all) choices.splice(3);  // all subjects: files or photos of full papers; the rest are made in one subject's bank
   const grid = h('div', { class: 'choice-grid', role: 'group', 'aria-label': 'How do you want to add questions?' }, choices.map(([key, title, hint]) =>
     h('button', { type: 'button', class: 'choice', 'data-key': key, 'aria-pressed': 'false', onclick: () => choose(key) }, h('strong', {}, title), h('span', { class: 'small muted' }, hint))));
   function choose(key) {
@@ -6066,3 +6108,95 @@ function formatEditor(d, tpl, seed) {
   } catch (e) { /* show sign-in */ }
   render();
 })();
+
+
+/* ---------- Uploads: every unfinished upload on one page ---------- */
+// Many past papers are read one after another on the server. This page follows them all, opens each for review,
+// and saves the clean questions of every finished upload in one press (the same rules as Save clean on a review
+// screen: topic not guessed, all options found, diagram done, answer present and not worked out by AI).
+async function viewUploads() {
+  const body = h('div', { class: 'stack' });
+  const head = h('div', { class: 'row', style: 'gap:.6rem;flex-wrap:wrap' });
+  mount(shell(h('div', { class: 'page-head' }, h('h1', {}, 'Uploads'), h('a', { class: 'btn small', href: '#/add' }, 'Add questions')), head, body));
+  let timer = null;
+  const ticket = location.hash;
+  async function paint() {
+    if (location.hash !== ticket) return;
+    let data;
+    try { data = await api('GET', '/api/imports'); } catch (e) { put(body, h('div', { class: 'card' }, e.message)); return; }
+    const rows = data.imports;
+    const finished = rows.filter((b) => !b.running && b.clean);
+    const cleanN = finished.reduce((n, b) => n + b.clean, 0);
+    const lookN = rows.reduce((n, b) => n + b.look, 0);
+    const reading = rows.filter((b) => b.running).length;
+    const saveAll = h('button', { class: 'btn primary', type: 'button', disabled: !cleanN, onclick: async () => {
+      if (!confirm(`Save ${cleanN} clean question${cleanN === 1 ? '' : 's'} from ${finished.length} upload${finished.length === 1 ? '' : 's'}?`)) return;
+      const ids = finished.map((b) => b.id);
+      let saved = 0, dups = 0;
+      for (let i = 0; i < ids.length; i += 20) {
+        const r = await attempt(() => api('POST', '/api/imports/save-clean', { ids: ids.slice(i, i + 20) }));
+        if (!r) break;
+        r.results.forEach((x) => { saved += x.saved; dups += x.duplicates || 0; });
+      }
+      toast(`${saved} question${saved === 1 ? '' : 's'} saved.` + (dups ? ` ${dups} already in the bank, skipped.` : ''));
+      await refreshWorkspaces();
+      paint();
+    } }, `Save all clean (${cleanN})`);
+    put(head, saveAll, h('span', { class: 'small muted' },
+      `${rows.length} upload${rows.length === 1 ? '' : 's'}` + (reading ? `, ${reading} being read or waiting their turn` : '') +
+      (lookN ? `, ${lookN} question${lookN === 1 ? '' : 's'} need a look` : '') + '. Uploads still being read are saved once they finish.'));
+    const status = (b) => {
+      if (b.running) return h('span', { class: 'small' }, b.state === 'queued' ? (b.message || 'Waiting for its turn.') : `Reading: ${b.read} of ${b.chunks} parts, ${b.found} found.` + (b.message ? ' ' + b.message : ''));
+      if (b.state === 'stopped') return h('span', { class: 'small error' }, b.message || 'Reading stopped. Open it and press Read the rest.');
+      if (b.unread) return h('span', { class: 'small' }, `${b.unread} part${b.unread === 1 ? '' : 's'} not read.` + (b.failed ? ' Open it and press Read the rest.' : ''));
+      return h('span', { class: 'small muted' }, 'Read');
+    };
+    put(body, rows.length ? h('div', { class: 'card table-wrap' }, h('table', {},
+      h('thead', {}, h('tr', {}, ['Paper', 'Bank', 'Reading', 'Clean', 'Need a look', ''].map((t) => h('th', {}, t)))),
+      h('tbody', {}, rows.map((b) => h('tr', {},
+        h('td', {}, h('strong', {}, b.name), b.source_ref ? h('div', { class: 'small muted' }, b.source_ref) : null),
+        h('td', { class: 'small' }, b.bank),
+        h('td', {}, status(b)),
+        h('td', {}, String(b.clean)),
+        h('td', {}, b.look ? chip(String(b.look), 'warn tiny') : '0'),
+        h('td', { class: 'row', style: 'justify-content:flex-end;gap:.4rem' },
+          h('a', { class: 'btn small', href: `#/add/${b.ws_id}/review/${b.id}` }, 'Review'),
+          h('button', { class: 'btn small danger', type: 'button', onclick: async () => {
+            if (!confirm(`Throw away "${b.name}" and its unreviewed questions?`)) return;
+            if (await attempt(() => api('DELETE', '/api/imports/' + b.id))) paint();
+          } }, 'Discard')))))))
+      : h('div', { class: 'card empty' }, 'No unfinished uploads. ', h('a', { href: '#/add' }, 'Add questions'), ' to start one.'));
+    clearTimeout(timer);
+    if (reading && location.hash === ticket) timer = setTimeout(paint, 6000);
+  }
+  await paint();
+}
+
+/* ---------- The PYQ desk: the owner's workspace for the shared library ---------- */
+// Questions approved here reach every institute licensed for their exam once they are published.
+function deskCard() {
+  const box = h('div', { class: 'card stack desk-card' }, h('h2', {}, 'PYQ library desk'), h('p', { class: 'muted' }, 'Loading\u2026'));
+  const paint = (st, result) => {
+    const rows = st.banks.filter((b) => b.waiting || b.published || b.unreviewed);
+    const publish = h('button', { class: 'btn primary', type: 'button', disabled: !st.waiting, onclick: async () => {
+      if (!confirm(`Publish ${st.waiting} question${st.waiting === 1 ? '' : 's'} to the shared PYQ library? Every institute licensed for their exam can use them in papers.`)) return;
+      const r = await attempt(() => api('POST', '/api/pyq-desk/publish', {}));
+      if (r) { toast(`${r.added} added to the library` + (r.duplicates ? `, ${r.duplicates} were already there` : '') + (r.error_count ? `, ${r.error_count} could not go in` : '') + '.'); paint(r.status, r); }
+    } }, `Publish ${st.waiting} to the library`);
+    put(box, h('h2', {}, 'PYQ library desk'),
+      h('p', { class: 'muted' }, 'Upload past papers here (Add questions, Many past papers at once), review them, then publish. '
+        + 'Only approved questions go to the shared library; institutes see the exams they are licensed for. '
+        + 'A question changed here after publishing keeps its library copy: delete that copy on the owner page and publish again.'),
+      rows.length ? h('div', { class: 'table-wrap' }, h('table', {},
+        h('thead', {}, h('tr', {}, ['Bank', 'Ready to publish', 'In the library', 'Not reviewed yet'].map((t) => h('th', {}, t)))),
+        h('tbody', {}, rows.map((b) => h('tr', {}, h('td', {}, `${EXAM_SHORT[b.exam] || b.exam} ${b.subject}`),
+          h('td', {}, b.publishable ? String(b.waiting) : h('span', { class: 'small muted' }, 'not a library subject')),
+          h('td', {}, String(b.published)), h('td', {}, String(b.unreviewed)))))))
+        : h('p', { class: 'small muted' }, 'Nothing here yet.'),
+      result && result.errors && result.errors.length ? h('details', {}, h('summary', {}, `${result.error_count} could not go in`),
+        h('ul', { class: 'small' }, result.errors.map((e) => h('li', {}, h('strong', {}, e.bank), e.question ? `: ${e.question}` : '', ` (${e.error})`)))) : null,
+      h('div', { class: 'row' }, publish, h('a', { class: 'btn', href: '#/uploads' }, 'Uploads')));
+  };
+  api('GET', '/api/pyq-desk/status').then((st) => paint(st)).catch((e) => put(box, h('p', { class: 'error' }, e.message)));
+  return box;
+}

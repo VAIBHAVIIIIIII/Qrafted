@@ -42,8 +42,10 @@ import imports
 import library
 import library_import
 import notify
+import papernames
 import patterns
 import printing
+import pyqdesk
 import ratelimit
 import readqueue
 import syllabus
@@ -118,6 +120,7 @@ FEATURE_ROUTES = {
         ("POST", r"/api/imports/(\d+)/remove-auto-crop"), ("POST", r"/api/imports/(\d+)/save"),
         ("POST", r"/api/imports/(\d+)/skip"), ("DELETE", r"/api/imports/(\d+)"), ("POST", r"/api/ws/(\d+)/figures"),
         ("PUT", r"/api/figures/(\d+)/scale"), ("PUT", r"/api/figures/(\d+)/whole"), ("POST", r"/api/imports/(\d+)/figure"),
+        ("POST", r"/api/ws/(\d+)/imports/bulk"), ("GET", r"/api/imports"), ("POST", r"/api/imports/save-clean"),
     ],
     "papers": [
         ("POST", r"/api/ws/(\d+)/generate"), ("POST", r"/api/papers/(\d+)/replace"),
@@ -493,7 +496,7 @@ def default_institute():
     cc = control.connect()
     try:
         control.init(cc)
-        rows = cc.execute("SELECT slug FROM institutes LIMIT 2").fetchall()
+        rows = cc.execute("SELECT slug FROM institutes WHERE kind = 'institute' LIMIT 2").fetchall()
     finally:
         cc.close()
     return rows[0]["slug"] if len(rows) == 1 else None
@@ -544,7 +547,7 @@ def resume_device(conn, device):
 
 
 def institute_json(inst):
-    return {"slug": inst["slug"], "name": inst["name"]} if inst else None
+    return {"slug": inst["slug"], "name": inst["name"], "pyq_desk": pyqdesk.is_desk(inst)} if inst else None
 
 
 def licence_json(inst, signed_in=True):
@@ -1889,7 +1892,7 @@ def ws_solution_draft(ctx, ws):
     if not str(b.get("text") or "").strip():
         raise ApiError(400, "Write the question first.")
     if not ai.enabled():
-        raise ApiError(400, engine.NO_KEY_HINT)
+        raise ApiError(400, ai.NO_KEY_MESSAGE)
     subject = ctx.conn.execute("SELECT s.name FROM workspaces w JOIN subjects s ON s.id = w.subject_id WHERE w.id = ?", (ws,)).fetchone()[0]
     question = {"qtype": b.get("qtype"), "text": b.get("text"), "options": b.get("options") if isinstance(b.get("options"), list) else [],
                 "left": b.get("left") if isinstance(b.get("left"), list) else [],
@@ -2250,11 +2253,136 @@ def import_read(ctx, bid):
     bid = batch_for(ctx, bid)
     batch = imports.get_batch(ctx.conn, bid)
     if batch["reader"] == "ai" and not ai.enabled():
-        raise ApiError(400, engine.NO_KEY_HINT)
+        raise ApiError(400, ai.NO_KEY_MESSAGE)
     key, _, _ = _reader_args(ctx)
     if len(json.loads(batch["done_chunks"])) < batch["chunks"] and not readqueue.running(key, bid):
         _start_reading(ctx, bid)
     return readqueue.progress(ctx.conn, bid, key)
+
+
+# ----------------------------------------------------------------------------------------------
+# Many past papers at once, and every upload on one page
+# ----------------------------------------------------------------------------------------------
+
+def _bulk_files(raw, name):
+    """[(file name, PDF bytes)] from one uploaded PDF or a .zip of PDFs (other files in the zip are skipped)."""
+    import zipfile
+    if raw[:4] == b"PK\x03\x04":
+        try:
+            zf = zipfile.ZipFile(io.BytesIO(raw))
+        except zipfile.BadZipFile:
+            raise ApiError(400, "That .zip file is damaged.")
+        infos = [i for i in zf.infolist() if not i.is_dir() and i.filename.lower().endswith(".pdf")
+                 and not os.path.basename(i.filename).startswith((".", "__"))]
+        if not infos:
+            raise ApiError(400, "This .zip has no PDF files in it.")
+        if len(infos) > 60 or sum(i.file_size for i in infos) > 400 * 1024 * 1024:
+            raise ApiError(400, "Send at most 60 papers (400 MB unpacked) in one .zip.")
+        out = []
+        for i in sorted(infos, key=lambda i: i.filename.lower()):
+            if i.file_size > imports.MAX_PDF_BYTES:
+                out.append((os.path.basename(i.filename), None))
+                continue
+            out.append((os.path.basename(i.filename), zf.read(i)))
+        return out
+    if b"%PDF" not in raw[:1024]:
+        raise ApiError(400, f'"{name or "This file"}" is not a PDF or a .zip of PDFs.')
+    return [(name or "paper.pdf", raw)]
+
+
+@route("POST", r"/api/ws/(\d+)/imports/bulk", role="teacher", raw=True)
+def ws_bulk_import(ctx, ws):
+    """Past papers in bulk: one PDF (the screens send each picked PDF on its own) or a .zip of PDFs. Each paper
+    becomes its own upload, marked as a past paper with the year, date and shift read from its file name, and is
+    read in the background, one paper after another. ?all=1 sends each question to its own subject's bank (a full
+    paper); ?name= is the file's name."""
+    ws = own_workspace(ctx, ws)
+    if not ai.enabled():
+        raise ApiError(400, ai.NO_KEY_MESSAGE)
+    if not ctx.raw:
+        raise ApiError(400, "The file reached Qrafted empty.")
+    name = os.path.basename(str(ctx.query.get("name", [""])[0]))[:200]
+    me = ctx.conn.execute("SELECT exam, batch_id FROM workspaces WHERE id = ?", (ws,)).fetchone()
+    route = None
+    if ctx.query.get("all", [""])[0] == "1":
+        route = [r["id"] for r in ctx.conn.execute("SELECT id FROM workspaces WHERE exam = ? AND batch_id IS ?",
+                                                   (me["exam"], me["batch_id"]))
+                 if "questions" in access.perms_on(ctx.conn, ctx.user, r["id"])]
+    seen = {r["name"] for r in ctx.conn.execute("SELECT name FROM import_batches WHERE workspace_id IN (%s)"
+                                                % ",".join("?" * len(route or [ws])), route or [ws])}
+    uploads, skipped = [], []
+    for fname, data in _bulk_files(ctx.raw, name):
+        if data is None:
+            skipped.append({"name": fname, "why": "larger than %d MB" % (imports.MAX_PDF_BYTES // 1048576)})
+            continue
+        if fname in seen:
+            skipped.append({"name": fname, "why": "already uploaded to this bank (discard the old upload to read it again)"})
+            continue
+        seen.add(fname)
+        g = papernames.guess(fname, [me["exam"]] if me["exam"] else [])
+        ref = papernames.source_ref([me["exam"]], g) if me["exam"] else ""
+        try:
+            bid = imports.new_batch(ctx.conn, ws, "pdf", fname, "pyq", ref, use_ai=True, topic_id=None, route=route)
+            info = imports.add_pdf(ctx.conn, bid, data)
+        except engine.EngineError as exc:
+            ctx.conn.rollback()
+            skipped.append({"name": fname, "why": str(exc)})
+            continue
+        if info.get("reader") == "ai":
+            _start_reading(ctx, bid)
+        else:
+            ctx.conn.commit()
+        uploads.append({"id": bid, "name": fname, "source_ref": ref, "check": g["check"], "chunks": info.get("chunks")})
+    return {"uploads": uploads, "skipped": skipped}
+
+
+def _upload_banks(ctx):
+    return [w for w in ctx.conn.execute(WS_SELECT + " ORDER BY w.exam, s.name").fetchall()
+            if "questions" in access.perms_on(ctx.conn, ctx.user, w["id"])]
+
+
+@route("GET", r"/api/imports", role="teacher")
+def all_imports(ctx):
+    """Every unfinished upload in the banks this person adds questions to, with its reading progress and how many
+    questions are clean (nothing to check) and how many need a look."""
+    key, _, _ = _reader_args(ctx)
+    out = []
+    for w in _upload_banks(ctx):
+        for b in imports.open_batches(ctx.conn, w["id"]):
+            p = readqueue.progress(ctx.conn, b["id"], key, restart=lambda bid=b["id"]: _start_reading(ctx, bid))
+            clean, look = imports.clean_items(ctx.conn, b["id"]) if b["pending"] else ([], 0)
+            ref = ctx.conn.execute("SELECT source_ref FROM import_batches WHERE id = ?", (b["id"],)).fetchone()[0]
+            out.append(dict(b, ws_id=w["id"], bank=bank_name(w), source_ref=ref, state=p["state"], message=p["message"],
+                            running=p["running"], chunks=p["chunks"], read=len(p["done"]), failed=len(p["failed"]),
+                            found=p["found"], clean=len(clean), look=look))
+    out.sort(key=lambda x: x["id"])
+    return {"imports": out}
+
+
+@route("POST", r"/api/imports/save-clean", role="teacher")
+def imports_save_clean(ctx):
+    """Save the clean questions (nothing to check) of these uploads, as Save clean does on each review screen.
+    Questions that need a look stay in their upload."""
+    ids = ctx.body.get("ids")
+    if not isinstance(ids, list) or not ids or len(ids) > 200 or not all(type(i) is int for i in ids):
+        raise ApiError(400, "Choose the uploads to save.")
+    results = []
+    for bid in ids:
+        bid = batch_for(ctx, bid)
+        batch = imports.get_batch(ctx.conn, bid)
+        ws = batch["workspace_id"]
+        items, look = imports.clean_items(ctx.conn, bid)
+        route = imports.batch_options(batch).get("route") or []
+        allowed = [w for w in set(route) | {ws} if "questions" in access.perms_on(ctx.conn, ctx.user, w)]
+        saved = dups = failed = 0
+        for start in range(0, len(items), 200):
+            res = track_new_questions(ctx, ws, lambda part=items[start:start + 200]: imports.save_items(ctx.conn, bid, part, [], allowed),
+                                      also=route)
+            saved += sum(1 for r in res if r.get("ok") and not r.get("skipped"))
+            dups += sum(1 for r in res if r.get("skipped"))
+            failed += sum(1 for r in res if not r.get("ok"))
+        results.append({"id": bid, "saved": saved, "duplicates": dups, "failed": failed, "look": look + failed})
+    return {"results": results, "saved": sum(r["saved"] for r in results)}
 
 
 @route("GET", r"/api/imports/(\d+)/progress", role="teacher")
@@ -2664,6 +2792,90 @@ def _owner_library_figure(kind, num):
     mime = "image/jpeg" if path.endswith(".jpg") else "image/png" if path.endswith(".png") else "image/webp"
     with open(path, "rb") as fh:
         return Raw(mime, fh.read(), "private, max-age=86400, immutable")
+
+
+# ----------------------------------------------------------------------------------------------
+# The PYQ desk (pyqdesk.py): the owner's own workspace with the full upload and review screens, published into the
+# shared PYQ library. The owner page opens it with a one-time link; it is the only institute folder the owner enters.
+# ----------------------------------------------------------------------------------------------
+
+def desk_url(slug, token):
+    path = f"/api/pyq-desk/enter/{slug}/{token}"
+    if BASE_DOMAIN:
+        return ("https://" if SECURE_COOKIE else "http://") + f"{slug}.{BASE_DOMAIN}{path}"
+    return path
+
+
+@route("POST", r"/api/owner/pyq-desk", role="owner")
+def owner_open_desk(ctx):
+    try:
+        slug = pyqdesk.ensure(ctx.conn)
+    except pyqdesk.DeskError as exc:
+        raise ApiError(400, str(exc))
+    return {"url": desk_url(slug, pyqdesk.new_handoff(ctx.conn, ctx.user["id"], slug))}
+
+
+@route("GET", r"/api/owner/pyq-desk", role="owner")
+def owner_desk_status(ctx):
+    slug = pyqdesk.desk_slug(ctx.conn)
+    if not slug or not tenancy.exists(slug):
+        return {"exists": False}
+    conn = tenancy.connect(slug)
+    try:
+        st = pyqdesk.status(conn)
+        conn.commit()
+        open_uploads = conn.execute("SELECT COUNT(*) FROM import_batches").fetchone()[0]
+    finally:
+        conn.close()
+    return dict(st, exists=True, uploads=open_uploads)
+
+
+@route("GET", r"/api/pyq-desk/enter/([a-z0-9-]+)/([A-Za-z0-9_-]{16,64})", role=None, access="always")
+def pyq_desk_enter(ctx, slug, token):
+    """The one-time link from the owner page: signs the owner in to the desk as its head admin, makes a bank for
+    every subject of every exam the first time, and opens the app."""
+    if not pyqdesk.is_desk(ctx.institute):
+        raise ApiError(404, "Not found.")
+    cc = control.connect()
+    try:
+        ok = pyqdesk.take_handoff(cc, ctx.institute["slug"], token)
+        cc.commit()
+    finally:
+        cc.close()
+    if not ok:
+        raise ApiError(403, "This link has been used or is too old. Open the PYQ desk again from the owner page.")
+    uid = pyqdesk.desk_user(ctx.conn)
+    for exam in ctx.institute["licence"]["exams"]:
+        batchmod.make_missing_banks(ctx.conn, exam)
+    session = secrets.token_urlsafe(32)
+    ctx.conn.execute("INSERT INTO sessions (token, user_id, created_at, device_id) VALUES (?, ?, ?, NULL)",
+                     (db.token_hash(session), uid, time.time()))
+    ctx.cookie = ("set", ctx.institute["slug"] + "." + session)
+    page = ('<!doctype html><meta charset="utf-8"><meta http-equiv="refresh" content="0;url=/">'
+            '<title>PYQ desk</title><p><a href="/">Open the PYQ desk</a></p>')
+    return Raw("text/html; charset=utf-8", page.encode(), "no-store")
+
+
+def need_desk(ctx):
+    if not pyqdesk.is_desk(ctx.institute):
+        raise ApiError(404, "Not found.")
+
+
+@route("GET", r"/api/pyq-desk/status", role="head")
+def pyq_desk_status(ctx):
+    need_desk(ctx)
+    return pyqdesk.status(ctx.conn)
+
+
+@route("POST", r"/api/pyq-desk/publish", role="head")
+def pyq_desk_publish(ctx):
+    """Copy the desk's approved questions that are not in the shared PYQ library yet into it."""
+    need_desk(ctx)
+    ws_ids = ctx.body.get("ws_ids")
+    if ws_ids is not None and (not isinstance(ws_ids, list) or not all(type(w) is int for w in ws_ids)):
+        raise ApiError(400, "Choose the banks to publish.")
+    result = pyqdesk.publish(ctx.conn, ws_ids)
+    return dict(result, status=pyqdesk.status(ctx.conn))
 
 
 @route("GET", r"/api/owner/institutes", role="owner")
@@ -3299,7 +3511,10 @@ class Handler(BaseHTTPRequestHandler):
         if device and from_host is not None and from_host != device[0]:
             device = None
         slug, token = None, None
-        if session and (from_host is None or from_host == session[0]):
+        if rt.fn is pyq_desk_enter:  # the link names the desk; any other sign-in in this browser does not count
+            slug = from_host or tenancy.clean_slug(mt.group(1))
+            device = None
+        elif session and (from_host is None or from_host == session[0]):
             slug, token = session
         elif device and rt.fn is not api_login:
             slug = device[0]

@@ -158,6 +158,15 @@ def parallel_reads():
         return 1
 
 
+# What people see when reading with AI is not set up: no AI provider or model is named on any screen.
+NO_KEY_MESSAGE = "Reading with AI is not switched on for this site yet. Please ask Qrafted to turn it on."
+SETUP_MESSAGE = "We could not connect to the reading service. Please ask Qrafted to check the setup."
+
+
+class SetupError(AiError):
+    """Reading with AI is not set up (no key, a rejected key, no model): trying again will not help."""
+
+
 class Busy(AiError):
     """The service is overloaded, rate limited or slow: trying again later can work. wait: seconds the service asked
     for. daily: the key's daily quota for this model is used up (waiting minutes will not help; another model can)."""
@@ -268,7 +277,7 @@ def _call(prompt, system=SYSTEM, inline=None, timeout=TIMEOUT, max_tokens=None, 
                 return _call_once(model, prompt, system, inline, timeout, max_tokens, info)
             except _NoModel as exc:
                 if m_index == 0:
-                    raise AiError(f"The AI model {model} is not available to this key. Check GEMINI_MODEL.")
+                    raise SetupError(SETUP_MESSAGE)
                 break
             except Busy as exc:
                 last = exc
@@ -278,19 +287,18 @@ def _call(prompt, system=SYSTEM, inline=None, timeout=TIMEOUT, max_tokens=None, 
                 if attempt < tries - 1:
                     sleep(max(_jitter(RETRY_WAITS[min(attempt, len(RETRY_WAITS) - 1)]), min(exc.wait, 60)))
     if last is None:
-        raise AiError("No AI model could be used. Check GEMINI_MODEL.")
+        raise SetupError(SETUP_MESSAGE)
     if daily_all:
-        raise Busy("The AI key's daily limit is used up for every model it can use. Reading goes on when the "
-                   "limit resets (usually after midnight US Pacific time), or sooner with a paid key.", wait=3600,
-                   daily=True)
-    raise Busy(str(last) + " Tried again several times.", wait=last.wait)
+        raise Busy("Today's reading limit is used up. Reading goes on when it resets, usually around 1:30 PM "
+                   "India time.", wait=3600, daily=True)
+    raise Busy(str(last) + " We tried again several times.", wait=last.wait)
 
 
 def _call_once(model, prompt, system, inline, timeout, max_tokens, info=None):
     """One generateContent call. inline = {"mimeType": ..., "data": <base64>} sends a file with the prompt."""
     key = api_key()
     if not key:
-        raise AiError("No AI key is set. Add GEMINI_API_KEY to this deployment.")
+        raise SetupError(NO_KEY_MESSAGE)
     url = f"{API_ROOT}/{model}:generateContent"
     parts = ([{"inlineData": inline}] if inline else []) + [{"text": prompt}]
     config = {"responseMimeType": "application/json"}
@@ -315,7 +323,7 @@ def _call_once(model, prompt, system, inline, timeout, max_tokens, info=None):
         except Exception:
             pass
         if exc.code in (401, 403):
-            raise AiError("The AI service rejected the API key. Check GEMINI_API_KEY.")
+            raise SetupError(SETUP_MESSAGE)
         if exc.code == 404 or (exc.code == 400 and "not found" in detail.lower() and "model" in detail.lower()):
             raise _NoModel(detail or f"Model {model} not found.")
         if exc.code in RETRY_CODES:
@@ -326,28 +334,28 @@ def _call_once(model, prompt, system, inline, timeout, max_tokens, info=None):
             wait = max(wait, _retry_delay(body))
             if exc.code == 429:
                 daily = _daily_quota(body, detail)
-                raise Busy("The AI key's daily limit for this model is used up." if daily else
-                           "The AI rate limit was reached.", wait, daily)
-            raise Busy(f"The AI service is busy (HTTP {exc.code}).", wait)
-        raise AiError(f"The AI service returned HTTP {exc.code}." + (f" {detail[:180]}" if detail else ""))
+                raise Busy("Today's reading limit is used up." if daily else
+                           "Too many pages at once, so we are waiting a moment.", wait, daily)
+            raise Busy("The reading service is busy right now.", wait)
+        raise AiError(f"We could not read this just now (error {exc.code}). Please try again.")
     except (TimeoutError, ConnectionError):
-        raise Busy("The AI service took too long to answer.")
+        raise Busy("Reading took too long.")
     except urllib.error.URLError as exc:
         if isinstance(getattr(exc, "reason", None), (TimeoutError, ConnectionError)):
-            raise Busy("The AI service took too long to answer.")
-        raise AiError("Could not reach the AI service. Check this machine's internet access.")
+            raise Busy("Reading took too long.")
+        raise AiError("We could not reach the reading service. Please try again in a while.")
     except ValueError:
-        raise AiError("The AI sent a reply that could not be read.")
+        raise AiError("We got a reply we could not read. Please try again.")
     candidates = data.get("candidates") or []
     if not candidates:
-        raise AiError("The AI returned no answer (the prompt may have been blocked).")
+        raise AiError("We could not read these pages. Please try again.")
     reason = candidates[0].get("finishReason")
     if info is not None:
         info.update(model=model, finish=reason or "")
     parts = (candidates[0].get("content") or {}).get("parts") or []
     text = "".join(p.get("text", "") for p in parts)
     if not text.strip():
-        raise AiError("The AI returned an empty answer" + (f" ({reason})." if reason else "."))
+        raise AiError("We got an empty reply. Please try again.")
     return text
 
 
@@ -384,7 +392,7 @@ def tag_questions(subject, items):
     if not items:
         return []
     if not enabled():
-        raise AiError("No AI key is set. Add GEMINI_API_KEY to this deployment.")
+        raise SetupError(NO_KEY_MESSAGE)
     results = []
     for start in range(0, len(items), CHUNK):
         batch = items[start:start + CHUNK]
@@ -677,7 +685,7 @@ def extract_questions(subject, topics, mime, data, own_pages=0, lookahead=False)
     "truncated": True when the reply hit the output limit (some questions may be missing)}.
     own_pages/lookahead: the chunk's own pages, and whether one more page follows only to finish a question."""
     if not enabled():
-        raise AiError("No AI key is set. Add GEMINI_API_KEY to this deployment.")
+        raise SetupError(NO_KEY_MESSAGE)
     prompt = PROMPT_EXTRACT.format(subject=subject or "the subject",
                                    topics="\n".join("- " + t for t in topics) or "- (none)",
                                    pages=_pages_note(own_pages, lookahead))
@@ -727,7 +735,7 @@ def draft_solution(subject, question):
     """question: {qtype, text, options, left, right, answer}. Returns {"solution", "answer"}; the caller must label
     it unverified. Text only."""
     if not enabled():
-        raise AiError("No AI key is set. Add GEMINI_API_KEY to this deployment.")
+        raise SetupError(NO_KEY_MESSAGE)
     parts = [f"Subject: {subject}", f"Type: {QTYPE_LABEL.get(question.get('qtype'), question.get('qtype'))}",
              "Question: " + str(question.get("text") or "").strip()[:4000]]
     for letter, opt in zip("ABCD", question.get("options") or []):
@@ -745,7 +753,7 @@ def draft_solution(subject, question):
         data = {"solution": (text or "").strip()}
     solution = str((data or {}).get("solution") or "").strip() if isinstance(data, dict) else ""
     if not solution:
-        raise AiError("The AI gave no solution. Try again or write it yourself.")
+        raise AiError("We could not draft a solution. Try again or write it yourself.")
     return {"solution": solution[:6000], "answer": str(data.get("answer") or "").strip()[:60]}
 
 

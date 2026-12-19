@@ -11,10 +11,15 @@ works through every unread page group on its own:
 - progress (parts read, what it is waiting for) is kept on the upload, so the screens can show it and the teacher can
   leave and come back; if the server restarts, the next look at the progress starts the reading again.
 
+Uploads take turns: at most QRAFTED_UPLOADS_AT_ONCE uploads (default 1) are read at the same time on the server,
+the rest wait in line in the order they were started ("queued", with how many are ahead). Twenty past papers
+uploaded together are read one after another instead of all asking Gemini at once.
+
 Reading writes nothing while Gemini thinks (imports.extract_chunk does its AI calls first), so the rest of the app
 keeps working during a long upload.
 """
 import json
+import os
 import random
 import threading
 import time
@@ -30,6 +35,56 @@ MAX_TRIES = len(BACKOFF) + 1
 
 _jobs = {}  # (institute key, batch id) -> Job
 _lock = threading.Lock()
+_turns = threading.Condition()
+_line = []  # jobs waiting for their turn or being read, oldest first
+_reading = []  # jobs being read now
+
+
+def uploads_at_once():
+    try:
+        return max(1, min(8, int(os.environ.get("QRAFTED_UPLOADS_AT_ONCE") or 1)))
+    except ValueError:
+        return 1
+
+
+def _take_turn(job):
+    """Wait until this upload may be read (FIFO, uploads_at_once() at a time). False when it was stopped meanwhile."""
+    said = None
+    with _turns:
+        _line.append(job)
+        try:
+            while True:
+                if job.stop.is_set():
+                    return False
+                waiting = [j for j in _line if j not in _reading]
+                if len(_reading) < uploads_at_once() and waiting and waiting[0] is job:
+                    _reading.append(job)
+                    break
+                ahead = len(_reading) + waiting.index(job)
+                if ahead != said:
+                    said = ahead
+                    _turns.release()
+                    try:
+                        _save(job, state="queued", message=f"Waiting for its turn: {ahead} upload{'s' if ahead != 1 else ''} "
+                                                           "ahead of it. It starts on its own.")
+                    finally:
+                        _turns.acquire()
+                _turns.wait(2)
+        finally:
+            if job not in _reading:
+                _line.remove(job)
+    if said is not None:
+        _save(job, state="reading", message="")
+    return True
+
+
+def _give_turn(job):
+    with _turns:
+        if job in _reading:
+            _reading.remove(job)
+        if job in _line:
+            _line.remove(job)
+        _turns.notify_all()
 
 
 class Job:
@@ -101,8 +156,8 @@ def start(key, batch_id, connect, slug=None, on_read=None, sleep=None, wait=Fals
     finally:
         conn.close()
     _save(job, state="reading", message="", failed=[], retry_at=0, errors={}, started=time.time())
-    if wait:
-        _run(job)
+    if wait:  # tests and tools: read now, without waiting for a turn
+        _run(job, turn=False)
     else:
         threading.Thread(target=_run, args=(job,), daemon=True, name=f"read-{key}-{batch_id}").start()
     return True
@@ -120,8 +175,12 @@ def _next(job):
         return job.queue.pop(0) if job.queue and not job.stop.is_set() else None
 
 
-def _run(job):
+def _run(job, turn=True):
     token = tenancy.activate(job.slug) if job.slug else None
+    if turn and not _take_turn(job):
+        if token is not None:
+            tenancy.deactivate(token)
+        return
     try:
         workers = max(1, min(ai.parallel_reads(), len(job.queue) or 1))
         threads = [threading.Thread(target=_worker, args=(job,), daemon=True) for _ in range(workers - 1)]
@@ -140,6 +199,8 @@ def _run(job):
         _save(job, state="stopped", message="Reading stopped because of an error on the server. Press Read the rest to go on.")
     finally:
         job.stop.set()
+        if turn:
+            _give_turn(job)
         if token is not None:
             tenancy.deactivate(token)
 
@@ -183,8 +244,8 @@ def _read_one(job, chunk):
             if attempt == MAX_TRIES:
                 break
             pause = max(BACKOFF[attempt - 1] * (1 + 0.3 * random.random()), min(exc.wait, 600))
-            _save(job, message=f"The AI is busy. Part {chunk + 1} is tried again in {int(pause)} seconds "
-                               f"(try {attempt + 1} of {MAX_TRIES}). Other parts already read are safe.",
+            _save(job, message=f"Reading is busy right now. We try part {chunk + 1} again in {int(pause)} seconds "
+                               f"(try {attempt + 1} of {MAX_TRIES}). Parts already read are safe.",
                   retry_at=time.time() + pause)
             if not job.wait(pause):
                 return
@@ -194,8 +255,7 @@ def _read_one(job, chunk):
             if "not found" in str(exc).lower() and "upload" in str(exc).lower():  # the upload was discarded
                 job.stop.set()
                 return
-            if isinstance(exc, ai.AiError) and ("key" in str(exc).lower() and "reject" in str(exc).lower()
-                                                or "No AI key" in str(exc)):
+            if isinstance(exc, ai.SetupError):
                 job.stop.set()
                 with job.lock:
                     job.queue.clear()
@@ -210,7 +270,7 @@ def _read_one(job, chunk):
             return
         finally:
             conn.close()
-    _fail(job, chunk, "The AI stayed busy.")
+    _fail(job, chunk, "Reading stayed busy.")
 
 
 def _fail(job, chunk, why):
@@ -229,10 +289,12 @@ def progress(conn, batch_id, key=None, restart=None):
     done = json.loads(batch["done_chunks"])
     alive = running(key, batch_id) if key is not None else False
     state = value.get("state") or "idle"
-    if state == "reading" and not alive and restart and len(done) < batch["chunks"]:
+    if state == "queued":  # waiting for its turn counts as being read
+        state = "reading" if not alive else "queued"
+    if state in ("reading", "queued") and not alive and restart and len(done) < batch["chunks"]:
         restart()
         alive = True
-    elif state == "reading" and not alive:
+    elif state in ("reading", "queued") and not alive:
         state = "done" if len(done) >= batch["chunks"] else "stopped"
     found = conn.execute("SELECT COUNT(*) FROM staged_questions WHERE batch_id = ? AND status = 'pending'",
                          (batch_id,)).fetchone()[0]

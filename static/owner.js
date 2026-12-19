@@ -363,7 +363,30 @@ function viewList() {
         h('td', { class: 'small' }, testsSummary(i.tests_month)),
         h('td', {}, h('button', { class: 'btn small', type: 'button', onclick: () => licenceDialog(i) }, 'Licence'))))))) :
       h('div', { class: 'card' }, h('p', {}, 'No institutes yet. Create the first one.')),
+    deskCard(),
     libraryCard(ostate.library)));
+}
+
+// The PYQ desk: the owner's own workspace with every upload and review tool institutes have (many past papers at
+// once, AI diagram crops, Save clean). What is approved there is published into the shared PYQ library below.
+function deskCard() {
+  const info = h('p', { class: 'muted' }, 'Loading\u2026');
+  const open = h('button', { class: 'btn primary', type: 'button', onclick: async () => {
+    const tab = window.open('', '_blank');
+    try {
+      const res = await api('POST', '/api/owner/pyq-desk', {});
+      const url = new URL(res.url, location.href).href;
+      if (tab) tab.location.href = url; else location.href = url;
+    } catch (e) { if (tab) tab.close(); toast(e.message, true); }
+  } }, 'Open the PYQ desk');
+  api('GET', '/api/owner/pyq-desk').then((st) => {
+    info.textContent = st.exists
+      ? `${st.waiting} approved question${st.waiting === 1 ? '' : 's'} waiting to be published, ${st.uploads} upload${st.uploads === 1 ? '' : 's'} on the desk.`
+      : 'Opens a workspace with the full upload and review screens. Upload many past papers at once, review them, then publish them to the library.';
+  }).catch(() => { info.textContent = ''; });
+  return h('div', { class: 'card', style: 'margin-top:1.5rem' },
+    h('div', { class: 'row spread' }, h('h2', {}, 'PYQ desk'), open), info,
+    h('p', { class: 'hint' }, 'It opens in a new tab, signed in for you. Only questions you approve there and publish reach institutes.'));
 }
 
 // The shared PYQ library: what it holds, adding questions (one at a time or a CSV/JSON file), and deleting.
@@ -517,7 +540,7 @@ function libUploadDialog() {
           subject: subject.value, filename: f.name });
         const res = await uploadFile(`/api/owner/library/${kind}?${qs}`, f);
         if (kind === 'pdf') {
-          put(out, h('p', { class: 'banner' }, 'Uploaded. Gemini is reading the paper now; it takes a few minutes. '
+          put(out, h('p', { class: 'banner' }, 'Uploaded. We are reading the paper now; it takes a few minutes. '
             + 'You can close this window: progress shows under "Papers being read" on this page.'));
           dlg.dataset.changed = '1';
           pollJobs();
@@ -537,7 +560,7 @@ function libUploadDialog() {
     go.disabled = false; go.textContent = 'Upload';
   } },
   h('ul', { class: 'small muted' },
-    h('li', {}, h('strong', {}, 'PDF: '), 'an official past paper, ideally the one with answer keys. Gemini reads it and diagrams are taken from the paper. '
+    h('li', {}, h('strong', {}, 'PDF: '), 'an official past paper, ideally the one with answer keys. We read it and take the diagrams from the paper. '
       + 'Questions missing an answer or a diagram are listed for you to add by hand.'),
     h('li', {}, h('strong', {}, 'Zip: '), 'the file a bank\'s "Export questions" gives, with its diagrams.'),
     h('li', {}, h('strong', {}, 'CSV or JSON: '), 'columns type, difficulty, question, option_a to option_d, answer, solution, topic.')),

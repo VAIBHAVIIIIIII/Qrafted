@@ -152,7 +152,7 @@ def start_pdf_job(data, opts):
     if not data.startswith(b"%PDF"):
         raise library.LibraryError("That file is not a PDF.")
     if not ai.enabled():
-        raise library.LibraryError("Reading a PDF needs Gemini: put GEMINI_API_KEY in /etc/qrafted/env and restart.")
+        raise library.LibraryError("Reading with AI is not switched on yet. Add the AI key to the server settings (docs/DEPLOY.md) and restart.")
     if not opts.get("exams"):
         raise library.LibraryError("Say which exam the paper is from.")
     if not shutil.which("pdftotext") or not shutil.which("pdftohtml"):
@@ -198,7 +198,7 @@ def _extract(subject_name, topic_names, data, log, label):
         except ai.AiError as exc:
             text = str(exc)
             if "RECITATION" in text or "blocked" in text.lower():
-                log(f"{label}: Gemini declined to read these pages; add them by hand.")
+                log(f"{label}: we could not read these pages; add them by hand.")
                 return {"questions": [], "answer_key": []}
             if "rate limit" in text.lower() or "HTTP 5" in text or "reach" in text.lower():
                 wait = min(60 * attempt, 600)

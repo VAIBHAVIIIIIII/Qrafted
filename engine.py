@@ -60,7 +60,7 @@ AUTO_DIFFICULTY = ("", "auto", "ai", "gemini")
 LEVEL_KEYS = {1: ("1", "easy"), 2: ("2", "medium"), 3: ("3", "hard")}
 LEVEL_NAMES = {1: "easy", 2: "medium", 3: "hard"}
 ASIDE_PAPERS = 3
-NO_KEY_HINT = "No AI key is set, so this question has no difficulty. Add GEMINI_API_KEY, or pick easy, medium or hard yourself."
+NO_KEY_HINT = "We can't judge how hard this question is right now. Pick easy, medium or hard yourself."
 
 
 class EngineError(Exception):

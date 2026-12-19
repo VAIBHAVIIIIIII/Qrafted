@@ -122,7 +122,7 @@ class FallbackTests(RetryTests):
         with self.assertRaises(ai.Busy) as err:
             self.call()
         self.assertTrue(err.exception.daily)
-        self.assertIn("daily limit", str(err.exception))
+        self.assertIn("reading limit is used up", str(err.exception))
 
     def test_gemini_retry_delay_is_respected(self):
         Fake.plan = [(429, {"message": "slow down", "details": [{"@type": "type.googleapis.com/google.rpc.RetryInfo",
@@ -134,7 +134,8 @@ class FallbackTests(RetryTests):
         Fake.plan = [404]
         with self.assertRaises(ai.AiError) as err:
             self.call()
-        self.assertIn("GEMINI_MODEL", str(err.exception))
+        self.assertIsInstance(err.exception, ai.SetupError)
+        self.assertNotIn("Gemini", str(err.exception))
 
     def test_cut_off_reply_is_reported(self):
         info = {}

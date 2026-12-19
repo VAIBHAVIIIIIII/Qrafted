@@ -59,7 +59,8 @@ class ReturnedBadgeTests(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which('node'), 'node is not installed')
     def test_count_only_where_they_add_questions(self):
-        can = re.search(r"^const can = .*$", APP, re.M).group(0)
+        can = "const state = { licence: null };\n" + "\n".join(
+            re.search(r"^const %s = .*$" % name, APP, re.M).group(0) for name in ("feature", "FEATURE_OF_PERM", "can"))
         fn = re.search(r"^function returnedIn\(banks\) \{.*\}$", APP, re.M).group(0)
         banks = [{'perms': ['questions'], 'counts': {'returned': 3}},
                  {'perms': ['generate'], 'counts': {'returned': 5}},

@@ -80,7 +80,9 @@ CREATE TABLE IF NOT EXISTS institutes (
     slug TEXT NOT NULL UNIQUE,
     name TEXT NOT NULL,
     contact TEXT NOT NULL DEFAULT '',
-    created_at REAL NOT NULL DEFAULT (strftime('%s', 'now'))
+    created_at REAL NOT NULL DEFAULT (strftime('%s', 'now')),
+    -- 'institute', or 'library' for the owner's PYQ desk (pyqdesk.py): never listed, licensed or handed over
+    kind TEXT NOT NULL DEFAULT 'institute'
 );
 CREATE TABLE IF NOT EXISTS licences (
     institute_id INTEGER PRIMARY KEY REFERENCES institutes(id) ON DELETE CASCADE,
@@ -115,6 +117,13 @@ CREATE TABLE IF NOT EXISTS owners (
     name TEXT NOT NULL,
     pw_salt TEXT NOT NULL,
     pw_hash TEXT NOT NULL
+);
+-- One-time links that take the owner from the owner page into the PYQ desk (pyqdesk.py). token: SHA-256 hash.
+CREATE TABLE IF NOT EXISTS owner_handoffs (
+    token TEXT PRIMARY KEY,
+    slug TEXT NOT NULL,
+    owner_id INTEGER NOT NULL,
+    created_at REAL NOT NULL
 );
 CREATE TABLE IF NOT EXISTS owner_sessions (
     token TEXT PRIMARY KEY,
@@ -172,6 +181,8 @@ def init(conn):
     if "paper_cap" not in {r[1] for r in conn.execute("PRAGMA table_info(licences)")}:
         # institutes from before the cap keep making papers without a limit until the owner sets one
         conn.execute("ALTER TABLE licences ADD COLUMN paper_cap INTEGER")
+    if "kind" not in {r[1] for r in conn.execute("PRAGMA table_info(institutes)")}:
+        conn.execute("ALTER TABLE institutes ADD COLUMN kind TEXT NOT NULL DEFAULT 'institute'")
     cols = {r[1] for r in conn.execute("PRAGMA table_info(licences)")}
     if "tier" not in cols:  # institutes from before tiers keep every feature they had: Pro
         conn.execute("ALTER TABLE licences ADD COLUMN tier TEXT NOT NULL DEFAULT 'pro'")
@@ -305,7 +316,7 @@ def institute(conn, slug, today=None):
     if not tenancy.valid_slug(slug):
         return None
     row = conn.execute(
-        "SELECT i.id, i.slug, i.name, i.contact, i.created_at, l.plan, l.access, l.valid_until, l.status, l.grace_full_days, "
+        "SELECT i.id, i.slug, i.name, i.contact, i.created_at, i.kind, l.plan, l.access, l.valid_until, l.status, l.grace_full_days, "
         "l.read_only_days, l.retention_days, l.paper_cap, l.tier, l.features FROM institutes i JOIN licences l ON l.institute_id = i.id WHERE i.slug = ?",
         (slug,)).fetchone()
     if not row:
@@ -313,7 +324,7 @@ def institute(conn, slug, today=None):
     lic = dict(row)
     lic["exams"] = exams_of(conn, row["id"])
     return {"id": row["id"], "slug": row["slug"], "name": row["name"], "contact": row["contact"],
-            "created_at": row["created_at"], "licence": licence_state(lic, today),
+            "created_at": row["created_at"], "kind": row["kind"], "licence": licence_state(lic, today),
             "settings": dict({k: row[k] for k in ("plan", "access", "valid_until", "status", "grace_full_days", "read_only_days",
                                                   "retention_days", "paper_cap")}, features=stored_features(row["features"])),
             "tests_month": tests_month(conn, row["id"], row["paper_cap"], today)}
@@ -469,7 +480,7 @@ def list_institutes(conn, today=None, usage_days=30):
     today = today or today_ist()
     since = (today - timedelta(days=usage_days - 1)).isoformat()
     out = []
-    for r in conn.execute("SELECT slug FROM institutes ORDER BY name"):
+    for r in conn.execute("SELECT slug FROM institutes WHERE kind = 'institute' ORDER BY name"):
         inst = institute(conn, r["slug"], today)
         inst["usage"] = {m: n for m, n in conn.execute(
             "SELECT metric, SUM(n) FROM usage WHERE institute_id = ? AND day >= ? GROUP BY metric", (inst["id"], since))}

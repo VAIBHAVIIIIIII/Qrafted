@@ -22,15 +22,15 @@ import figures
 import syllabus
 import tenancy
 
-EXAM_BITS = {"JEE_MAIN": 1, "JEE_ADV": 2, "MHT_CET": 4, "NEET": 8}
+EXAM_BITS = {"JEE_MAIN": 1, "JEE_ADV": 2, "MHT_CET": 4, "NEET": 8, "HSC": 16, "CBSE": 32}
 EXAM_WORDS = {"jee_main": "JEE_MAIN", "jee main": "JEE_MAIN", "main": "JEE_MAIN", "m": "JEE_MAIN",
               "jee_adv": "JEE_ADV", "jee advanced": "JEE_ADV", "jee adv": "JEE_ADV", "advanced": "JEE_ADV", "a": "JEE_ADV",
               "mht_cet": "MHT_CET", "mht cet": "MHT_CET", "mhtcet": "MHT_CET", "cet": "MHT_CET", "c": "MHT_CET",
-              "neet": "NEET", "n": "NEET"}
+              "neet": "NEET", "n": "NEET", "hsc": "HSC", "hsc board": "HSC", "cbse": "CBSE", "cbse board": "CBSE"}
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
--- exam_mask: the exams the question comes from, as bits (JEE_MAIN 1, JEE_ADV 2, MHT_CET 4, NEET 8)
+-- exam_mask: the exams the question comes from, as bits (JEE_MAIN 1, JEE_ADV 2, MHT_CET 4, NEET 8, HSC 16, CBSE 32)
 CREATE TABLE IF NOT EXISTS passages (
     id INTEGER PRIMARY KEY,
     subject TEXT NOT NULL,
