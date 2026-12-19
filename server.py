@@ -1900,7 +1900,7 @@ def ws_solution_draft(ctx, ws):
     try:
         draft = ai.draft_solution(subject, question)
     except ai.AiError as exc:
-        raise ApiError(502, f"AI could not draft a solution: {exc}")
+        raise ApiError(502, "We could not draft a solution just now. Try again or write it yourself.")
     return {"solution": draft["solution"], "answer": draft["answer"], "unverified": True,
             "label": "AI draft, unverified: check it before you rely on it."}
 
@@ -2436,7 +2436,7 @@ def import_answer_key(ctx, bid):
     try:
         entries = imports.read_answer_key_file(name, ctx.raw)
     except ai.AiError as exc:
-        raise ApiError(502, f"The answer key could not be read just now: {exc}")
+        raise ApiError(502, "We could not read the answer key just now. Try again in a few minutes.")
     return imports.add_answer_key(ctx.conn, bid, entries)
 
 

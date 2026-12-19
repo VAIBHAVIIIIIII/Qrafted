@@ -60,7 +60,7 @@ AUTO_DIFFICULTY = ("", "auto", "ai", "gemini")
 LEVEL_KEYS = {1: ("1", "easy"), 2: ("2", "medium"), 3: ("3", "hard")}
 LEVEL_NAMES = {1: "easy", 2: "medium", 3: "hard"}
 ASIDE_PAPERS = 3
-NO_KEY_HINT = "We can't judge how hard this question is right now. Pick easy, medium or hard yourself."
+NO_KEY_HINT = "Pick easy, medium or hard: automatic difficulty is not set up on this server."
 
 
 class EngineError(Exception):
@@ -425,7 +425,7 @@ def ai_tag(ws, questions):
     try:
         return [r["difficulty"] for r in ai.tag_questions(ws["subject_name"] + (f" ({exam})" if exam else ""), items)]
     except ai.AiError as exc:
-        raise EngineError(f"AI could not tag the difficulty: {exc} Pick a level yourself instead.")
+        raise EngineError("We could not set the difficulty just now. Pick a level yourself.")
 
 
 def _insert_question(conn, ws_id, q):

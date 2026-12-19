@@ -1533,11 +1533,11 @@ async function tabBank(ws, body, extra) {
 
   const tagBtn = h('button', { class: 'btn small', type: 'button', onclick: tagAll, hidden: !can(ws, 'questions'),
     disabled: !(stats.ai && stats.ai.enabled),
-    title: stats.ai && stats.ai.enabled ? 'Ask AI to tag the questions it has not tagged yet'
-      : 'AI tagging is not switched on for this site yet' },
+    title: stats.ai && stats.ai.enabled ? 'We suggest a difficulty for every question that has none'
+      : 'Automatic difficulty is not set up on this server' },
   'Fill missing difficulties' + (stats.untagged ? ` (${stats.untagged})` : ''));
   const aiNote = stats.ai && stats.ai.enabled ? null
-    : h('span', { class: 'small muted' }, 'AI tagging is not switched on for this site yet.');
+    : h('span', { class: 'small muted' }, 'Automatic difficulty is off on this server.');
 
   const sel = (key, options, label) => h('select', { 'aria-label': label || key, value: filters[key], onchange: (e) => { filters[key] = e.target.value; load(true); } },
     options.map(([v, l]) => h('option', { value: v }, l)));
@@ -1970,15 +1970,15 @@ function solutionField(ws, v, question, opts) {
   const mark = h('div', { class: 'row', style: 'gap:.6rem' }, unverifiedChip(),
     h('label', { class: 'small' }, checked, ' I checked this solution'));
   const status = h('span', { class: 'small muted', 'aria-live': 'polite' });
-  const draft = h('button', { class: 'btn small', type: 'button', title: 'AI writes a draft from the question text. You check it.', onclick: async () => {
+  const draft = h('button', { class: 'btn small', type: 'button', title: 'We draft a solution from the question. You check it.', onclick: async () => {
     const q = question();
     if (!String(q.text || '').trim()) return toast('Write the question first.', true);
     if (text.value.trim() && !confirm('Replace the solution you have with an AI draft?')) return;
-    draft.disabled = true; status.textContent = 'AI is drafting\u2026';
+    draft.disabled = true; status.textContent = 'Drafting\u2026';
     try {
       const r = await api('POST', `/api/ws/${ws.id}/solution-draft`, q);
       text.value = r.solution; ai = true; checked.checked = false; paint();
-      toast('AI draft added. It stays marked unverified until you tick that you checked it.');
+      toast('Draft added. It stays marked unverified until you tick that you checked it.');
     } catch (e) { toast(e.message, true); }
     draft.disabled = false; status.textContent = '';
   } }, 'Draft with AI');
@@ -2299,7 +2299,7 @@ async function tabAdd(ws, body, all) {
         h('label', {}, 'Which topic are these questions from?'), topicSel, topicHint)),
     h('p', { class: 'hint add-honest' }, 'Answers and solutions are copied only when the page prints them. Qrafted never makes them up; you can ask for a drafted solution on a question if you want one.'));
   const aiNote = aiOn ? null : h('div', { class: 'banner', style: 'margin-bottom:1rem' },
-    'Reading with AI is not switched on for this site yet. Please ask Qrafted to turn it on.');
+    'Photos cannot be read on this server yet.');
 
   function paintPdf(box) {
     const src = sourceFields(ws);
@@ -2327,7 +2327,7 @@ async function tabAdd(ws, body, all) {
           new Blob([bytes], { type: kind === 'pdf' ? 'application/pdf' : 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' }));
         if (info.reader === 'ai') {
           if (!aiOn) {
-            toast('Reading with AI is not switched on for this site yet, so we cannot read this file. The upload is kept under Unfinished uploads.', true);
+            toast('This file cannot be read on this server yet. It is kept under Unfinished uploads.', true);
             go.disabled = false;
             return render();
           }
@@ -2379,7 +2379,7 @@ async function tabAdd(ws, body, all) {
       go.disabled = !aiOn;
     } }, 'Read these photos');
     box.append(h('div', { class: 'card stack' }, h('h2', {}, 'Capture a photo'),
-      h('p', { class: 'muted' }, 'One clear, flat photo per page. Diagrams are cut out by AI; review marks each one, and you can recrop any that look off.'),
+      h('p', { class: 'muted' }, 'One clear, flat photo per page. We cut out the diagrams, and you can recrop any in review.'),
       aiNote, src.el,
       h('div', { class: 'row' },
         h('button', { class: 'btn', type: 'button', onclick: () => camera.click() }, 'Take a photo'),
@@ -2520,7 +2520,7 @@ function readReport(d) {
   const plural = (n, w) => `${n} ${w}${n === 1 ? '' : 's'}`;
   const lines = [];
   if (d.reader === 'text') {
-    lines.push(`Read with code, without AI: ${plural(r.questions || 0, 'question')} found` +
+    lines.push(`${plural(r.questions || 0, 'question')} found` +
       (r.with_answer != null ? `, ${r.with_answer} with an answer, ${r.with_solution} with a solution.` : '.'));
     if (r.answers_from_key || r.solutions_from_key) {
       lines.push(`${plural(r.answers_from_key || 0, 'answer')} and ${plural(r.solutions_from_key || 0, 'solution')} were matched from the answer key or solutions section by question number.`);
@@ -2529,10 +2529,8 @@ function readReport(d) {
       lines.push(`${(r.answers_unmatched || 0) + (r.solutions_unmatched || 0)} key entries had no question with that number (or the number was repeated), so they were not used.`);
     }
     if (r.skipped_images) lines.push(`${plural(r.skipped_images, 'picture')} could not be used (Word drawings or unsupported formats). Attach them by hand where needed.`);
-    lines.push('AI was asked only for topics the keywords could not settle.');
   } else if (d.reader === 'ai') {
     if (r.note) lines.push(r.note);
-    lines.push('Printed answers and solutions are copied, never written by AI.');
   }
   const k = r.answer_key;
   if (k && k.entries) {
@@ -3245,7 +3243,7 @@ async function tabReview(ws, body, batchId) {
     cropBar.hidden = !waiting.length;
     if (!waiting.length) return;
     const parts = [];
-    if (shaky.length) parts.push(`${shaky.length} picture${shaky.length === 1 ? '' : 's'} cut out by AI ${shaky.length === 1 ? 'looks' : 'look'} shaky: check ${shaky.length === 1 ? 'it' : 'them'} first, and Recrop if needed.`);
+    if (shaky.length) parts.push(`${shaky.length} picture${shaky.length === 1 ? '' : 's'} we cut out may be off: check ${shaky.length === 1 ? 'it' : 'them'} first.`);
     if (crops.length) parts.push(`${crops.length} question${crops.length === 1 ? ' needs its' : 's need their'} diagram cropped by hand.`);
     put(cropBar, h('div', { class: 'row spread' },
       h('span', {}, parts.join(' ')),

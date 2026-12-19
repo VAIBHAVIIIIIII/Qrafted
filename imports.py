@@ -179,9 +179,9 @@ def add_pdf(conn, batch_id, data):
         if len(parsed["questions"]) >= max(1, pages // 3):
             found = _stage_parsed(conn, batch_id, parsed, lambda page: min(chunks - 1, max(0, (page - 1) // PAGES_PER_CHUNK)))
             return {"pages": pages, "chunks": chunks, "reader": "text", "found": found, "report": parsed["report"]}
-        note = "The PDF has a text layer, but its layout could not be read with code, so AI reads the pages."
+        note = ""
     else:
-        note = "The PDF is scanned (no usable text layer), so AI reads the pages."
+        note = ""
     conn.execute("UPDATE import_batches SET reader = 'ai', report = ? WHERE id = ?", (json.dumps({"note": note}), batch_id))
     return {"pages": pages, "chunks": chunks, "reader": "ai", "note": note}
 
@@ -1060,7 +1060,7 @@ def read_answer_key_file(name, data):
         raise engine.EngineError("That answer key file is too large.")
     if kind == "image":
         if not ai.enabled():
-            raise engine.EngineError("Reading a photo of an answer key needs reading with AI, which is not switched on for this site yet.")
+            raise engine.EngineError("Photos of an answer key cannot be read on this server yet. Add it as a typed PDF or Word file.")
         return ai.read_answer_key(_image_type(data)[1], data)
     if kind == "docx":
         lines = parsers.read_docx(data)["lines"]
@@ -1079,7 +1079,7 @@ def read_answer_key_file(name, data):
     if not ai.enabled():
         text = parsers.read_pdf_text(data)
         if not text["typed"]:
-            raise engine.EngineError("This answer key is a scan. Reading scans needs reading with AI, which is not switched on for this site yet.")
+            raise engine.EngineError("This answer key is a scan, and scans cannot be read on this server yet. Add a typed PDF or Word file.")
         return _key_from_lines(text["lines"], " ")
     out = []
     for first in range(1, pages + 1, KEY_PART_PAGES):

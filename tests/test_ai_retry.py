@@ -1,10 +1,12 @@
 """Gemini calls: a busy, overloaded or rate-limited service is tried again, then the fallback model; a wrong key fails
 at once. A small local server stands in for Gemini."""
+import io
 import json
 import os
 import sys
 import threading
 import unittest
+from unittest import mock
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -122,7 +124,7 @@ class FallbackTests(RetryTests):
         with self.assertRaises(ai.Busy) as err:
             self.call()
         self.assertTrue(err.exception.daily)
-        self.assertIn("reading limit is used up", str(err.exception))
+        self.assertIn("reading limit", str(err.exception))
 
     def test_gemini_retry_delay_is_respected(self):
         Fake.plan = [(429, {"message": "slow down", "details": [{"@type": "type.googleapis.com/google.rpc.RetryInfo",
@@ -132,10 +134,11 @@ class FallbackTests(RetryTests):
 
     def test_a_missing_main_model_is_a_clear_error(self):
         Fake.plan = [404]
-        with self.assertRaises(ai.AiError) as err:
+        with mock.patch("sys.stderr", new_callable=io.StringIO) as log, self.assertRaises(ai.NotSetUp) as err:
             self.call()
-        self.assertIsInstance(err.exception, ai.SetupError)
-        self.assertNotIn("Gemini", str(err.exception))
+        self.assertIn("not working on this server", str(err.exception))
+        self.assertNotIn("GEMINI", str(err.exception))  # the screens never name the vendor or its settings
+        self.assertIn("GEMINI_MODEL", log.getvalue())  # the owner finds the cause in the server log
 
     def test_cut_off_reply_is_reported(self):
         info = {}

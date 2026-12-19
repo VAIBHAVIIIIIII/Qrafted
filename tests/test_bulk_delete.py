@@ -202,7 +202,7 @@ class LibraryFileTests(ServerCase):
             if saved is not None:
                 os.environ["GEMINI_API_KEY"] = saved
         self.assertEqual(status, 400)
-        self.assertIn(b"not switched on", body)
+        self.assertIn(b"not set up", body)
         self.assertEqual(o.json("GET", "/api/owner/library/jobs")[1]["jobs"], [])
 
     def test_pdf_reading_loads_complete_questions(self):

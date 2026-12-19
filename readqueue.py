@@ -244,8 +244,7 @@ def _read_one(job, chunk):
             if attempt == MAX_TRIES:
                 break
             pause = max(BACKOFF[attempt - 1] * (1 + 0.3 * random.random()), min(exc.wait, 600))
-            _save(job, message=f"Reading is busy right now. We try part {chunk + 1} again in {int(pause)} seconds "
-                               f"(try {attempt + 1} of {MAX_TRIES}). Parts already read are safe.",
+            _save(job, message=f"We are busy. Part {chunk + 1} tries again in {int(pause)} seconds (try {attempt + 1} of {MAX_TRIES}).",
                   retry_at=time.time() + pause)
             if not job.wait(pause):
                 return
@@ -255,7 +254,7 @@ def _read_one(job, chunk):
             if "not found" in str(exc).lower() and "upload" in str(exc).lower():  # the upload was discarded
                 job.stop.set()
                 return
-            if isinstance(exc, ai.SetupError):
+            if isinstance(exc, ai.NotSetUp):  # no key, or a refused one: trying again will not help
                 job.stop.set()
                 with job.lock:
                     job.queue.clear()
@@ -270,7 +269,7 @@ def _read_one(job, chunk):
             return
         finally:
             conn.close()
-    _fail(job, chunk, "Reading stayed busy.")
+    _fail(job, chunk, "We stayed busy too long. Try this part again later.")
 
 
 def _fail(job, chunk, why):

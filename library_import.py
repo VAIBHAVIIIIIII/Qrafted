@@ -152,7 +152,7 @@ def start_pdf_job(data, opts):
     if not data.startswith(b"%PDF"):
         raise library.LibraryError("That file is not a PDF.")
     if not ai.enabled():
-        raise library.LibraryError("Reading with AI is not switched on yet. Add the AI key to the server settings (docs/DEPLOY.md) and restart.")
+        raise library.LibraryError("Reading is not set up yet. Add the AI key to /etc/qrafted/env and restart (docs/DEPLOY.md).")
     if not opts.get("exams"):
         raise library.LibraryError("Say which exam the paper is from.")
     if not shutil.which("pdftotext") or not shutil.which("pdftohtml"):

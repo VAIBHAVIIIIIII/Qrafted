@@ -10,6 +10,7 @@ import base64
 import json
 import os
 import re
+import sys
 import urllib.error
 import urllib.request
 
@@ -47,6 +48,16 @@ Questions:"""
 
 class AiError(Exception):
     pass
+
+
+class NotSetUp(AiError):
+    """Reading is not set up on this server (no key, or the key was refused): trying again will not help."""
+
+
+def _setup_error(why):
+    """The screens get a plain message; the cause, with the setting to fix, goes to the server log for the owner."""
+    print(f"Qrafted AI setup: {why}", file=sys.stderr)
+    return NotSetUp("Reading is not working on this server right now. Ask the person who set up Qrafted to check the server.")
 
 
 def api_key():
@@ -158,13 +169,8 @@ def parallel_reads():
         return 1
 
 
-# What people see when reading with AI is not set up: no AI provider or model is named on any screen.
-NO_KEY_MESSAGE = "Reading with AI is not switched on for this site yet. Please ask Qrafted to turn it on."
-SETUP_MESSAGE = "We could not connect to the reading service. Please ask Qrafted to check the setup."
-
-
-class SetupError(AiError):
-    """Reading with AI is not set up (no key, a rejected key, no model): trying again will not help."""
+# What a screen says when reading is not set up (no AI provider is ever named on a screen).
+NO_KEY_MESSAGE = "Reading is not set up on this server yet."
 
 
 class Busy(AiError):
@@ -277,7 +283,7 @@ def _call(prompt, system=SYSTEM, inline=None, timeout=TIMEOUT, max_tokens=None, 
                 return _call_once(model, prompt, system, inline, timeout, max_tokens, info)
             except _NoModel as exc:
                 if m_index == 0:
-                    raise SetupError(SETUP_MESSAGE)
+                    raise _setup_error(f"the model {model} is not available to this key (check GEMINI_MODEL)")
                 break
             except Busy as exc:
                 last = exc
@@ -287,18 +293,18 @@ def _call(prompt, system=SYSTEM, inline=None, timeout=TIMEOUT, max_tokens=None, 
                 if attempt < tries - 1:
                     sleep(max(_jitter(RETRY_WAITS[min(attempt, len(RETRY_WAITS) - 1)]), min(exc.wait, 60)))
     if last is None:
-        raise SetupError(SETUP_MESSAGE)
+        raise _setup_error("no model could be used (check GEMINI_MODEL)")
     if daily_all:
-        raise Busy("Today's reading limit is used up. Reading goes on when it resets, usually around 1:30 PM "
-                   "India time.", wait=3600, daily=True)
-    raise Busy(str(last) + " We tried again several times.", wait=last.wait)
+        raise Busy("We have reached today's reading limit. Reading goes on by itself when the limit resets.", wait=3600,
+                   daily=True)
+    raise Busy(str(last) + " Tried again several times.", wait=last.wait)
 
 
 def _call_once(model, prompt, system, inline, timeout, max_tokens, info=None):
     """One generateContent call. inline = {"mimeType": ..., "data": <base64>} sends a file with the prompt."""
     key = api_key()
     if not key:
-        raise SetupError(NO_KEY_MESSAGE)
+        raise NotSetUp("Reading is not set up on this server yet.")
     url = f"{API_ROOT}/{model}:generateContent"
     parts = ([{"inlineData": inline}] if inline else []) + [{"text": prompt}]
     config = {"responseMimeType": "application/json"}
@@ -323,7 +329,7 @@ def _call_once(model, prompt, system, inline, timeout, max_tokens, info=None):
         except Exception:
             pass
         if exc.code in (401, 403):
-            raise SetupError(SETUP_MESSAGE)
+            raise _setup_error("the key was refused (check GEMINI_API_KEY)")
         if exc.code == 404 or (exc.code == 400 and "not found" in detail.lower() and "model" in detail.lower()):
             raise _NoModel(detail or f"Model {model} not found.")
         if exc.code in RETRY_CODES:
@@ -334,28 +340,27 @@ def _call_once(model, prompt, system, inline, timeout, max_tokens, info=None):
             wait = max(wait, _retry_delay(body))
             if exc.code == 429:
                 daily = _daily_quota(body, detail)
-                raise Busy("Today's reading limit is used up." if daily else
-                           "Too many pages at once, so we are waiting a moment.", wait, daily)
-            raise Busy("The reading service is busy right now.", wait)
-        raise AiError(f"We could not read this just now (error {exc.code}). Please try again.")
+                raise Busy("Today's reading limit is used up." if daily else "We are getting too many requests right now.", wait, daily)
+            raise Busy("We are busy right now.", wait)
+        raise AiError(f"Reading failed (error {exc.code}). Try again in a few minutes.")
     except (TimeoutError, ConnectionError):
         raise Busy("Reading took too long.")
     except urllib.error.URLError as exc:
         if isinstance(getattr(exc, "reason", None), (TimeoutError, ConnectionError)):
             raise Busy("Reading took too long.")
-        raise AiError("We could not reach the reading service. Please try again in a while.")
+        raise AiError("We could not connect. Check the server's internet connection.")
     except ValueError:
-        raise AiError("We got a reply we could not read. Please try again.")
+        raise AiError("We got a reply we could not read. Try again.")
     candidates = data.get("candidates") or []
     if not candidates:
-        raise AiError("We could not read these pages. Please try again.")
+        raise AiError("We got no answer for this. Try again.")
     reason = candidates[0].get("finishReason")
     if info is not None:
         info.update(model=model, finish=reason or "")
     parts = (candidates[0].get("content") or {}).get("parts") or []
     text = "".join(p.get("text", "") for p in parts)
     if not text.strip():
-        raise AiError("We got an empty reply. Please try again.")
+        raise AiError("We got an empty answer. Try again.")
     return text
 
 
@@ -392,7 +397,7 @@ def tag_questions(subject, items):
     if not items:
         return []
     if not enabled():
-        raise SetupError(NO_KEY_MESSAGE)
+        raise NotSetUp("Reading is not set up on this server yet.")
     results = []
     for start in range(0, len(items), CHUNK):
         batch = items[start:start + CHUNK]
@@ -699,7 +704,7 @@ def read_answer_key(mime=None, data=None, text=None):
     """Read a separate answer-key file: a PDF part or photo (vision), or the text of a Word file. Returns
     [{section, number, answer, solution}]."""
     if not enabled():
-        raise SetupError(NO_KEY_MESSAGE)
+        raise NotSetUp("Reading is not set up on this server yet.")
     if text is not None:
         prompt = KEY_PROMPT.format(what="text", text="\nThe text:\n" + text[:60000])
         reply = _call(prompt, system=KEY_SYSTEM, timeout=EXTRACT_TIMEOUT, max_tokens=EXTRACT_MAX_TOKENS)
@@ -730,7 +735,7 @@ def extract_questions(subject, topics, mime, data, own_pages=0, lookahead=False)
     "truncated": True when the reply hit the output limit (some questions may be missing)}.
     own_pages/lookahead: the chunk's own pages, and whether one more page follows only to finish a question."""
     if not enabled():
-        raise SetupError(NO_KEY_MESSAGE)
+        raise NotSetUp("Reading is not set up on this server yet.")
     prompt = PROMPT_EXTRACT.format(subject=subject or "the subject",
                                    topics="\n".join("- " + t for t in topics) or "- (none)",
                                    pages=_pages_note(own_pages, lookahead))
@@ -780,7 +785,7 @@ def draft_solution(subject, question):
     """question: {qtype, text, options, left, right, answer}. Returns {"solution", "answer"}; the caller must label
     it unverified. Text only."""
     if not enabled():
-        raise SetupError(NO_KEY_MESSAGE)
+        raise NotSetUp("Reading is not set up on this server yet.")
     parts = [f"Subject: {subject}", f"Type: {QTYPE_LABEL.get(question.get('qtype'), question.get('qtype'))}",
              "Question: " + str(question.get("text") or "").strip()[:4000]]
     for letter, opt in zip("ABCD", question.get("options") or []):
