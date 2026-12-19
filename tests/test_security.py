@@ -209,16 +209,16 @@ class DefaultPasswordTests(ServerCase):
         st, _ = self.admin.json("PUT", "/api/admin/students/default-password", {"password": "batch-pass"})
         self.assertEqual(st, 200)
 
-    def login(self, roll, password, ip=None):
+    def login(self, roll, password, dob=""):
         kid = self.client()
-        st, me = kid.json("POST", "/api/cbt/s/login", {"institute": "aaa", "roll": roll, "password": password})
+        st, me = kid.json("POST", "/api/cbt/s/login", {"institute": "aaa", "roll": roll, "password": password, "dob": dob})
         return kid, st, me
 
     def test_students_on_the_default_pick_their_own_at_first_sign_in(self):
         st, out = self.admin.json("POST", "/api/admin/students",
-                                  {"batch_id": self.batch, "text": "S1, Asha\nS2, Ben, own-pass-2"})
+                                  {"batch_id": self.batch, "text": "S1, Asha, 2008-05-14\nS2, Ben, own-pass-2"})
         self.assertEqual(st, 200, out)
-        kid, st, me = self.login("S1", "batch-pass")
+        kid, st, me = self.login("S1", "batch-pass", "2008-05-14")
         self.assertEqual(st, 200, me)
         self.assertTrue(me["student"]["must_change"])
         # no test opens and no result shows until then
@@ -227,7 +227,7 @@ class DefaultPasswordTests(ServerCase):
         st, err = kid.json("GET", "/api/cbt/s/tests/1/result")
         self.assertEqual((st, err.get("code")), (403, "change_password"))
         # a second sign-in elsewhere with the shared password
-        other, st, _ = self.login("S1", "batch-pass")
+        other, st, _ = self.login("S1", "batch-pass", "2008-05-14")
         self.assertEqual(st, 200)
         # the shared password itself is refused, and so is a short one
         self.assertEqual(kid.json("POST", "/api/cbt/s/password", {"password": "batch-pass"})[0], 400)
@@ -237,18 +237,18 @@ class DefaultPasswordTests(ServerCase):
         self.assertFalse(me["student"]["must_change"])
         self.assertEqual(kid.json("GET", "/api/cbt/s/me")[1]["student"]["roll"], "S1")  # still signed in here
         self.assertIsNone(other.json("GET", "/api/cbt/s/me")[1]["student"])  # the other sign-in ended
-        self.assertEqual(self.login("S1", "batch-pass")[1], 401)  # a classmate with the default can't get in
-        _k, st, me = self.login("S1", "asha-secret")
+        self.assertEqual(self.login("S1", "batch-pass", "2008-05-14")[1], 401)  # a classmate with the default can't get in
+        _k, st, me = self.login("S1", "asha-secret", "2008-05-14")
         self.assertEqual((st, me["student"]["must_change"]), (200, False))
         # a student given their own password is not asked
         _k, st, me = self.login("S2", "own-pass-2")
         self.assertEqual((st, me["student"]["must_change"]), (200, False))
 
     def test_giving_a_batch_the_default_asks_them_again(self):
-        st, out = self.admin.json("POST", "/api/admin/students", {"batch_id": self.batch, "text": "S3, Chitra, own-pass-3"})
+        st, out = self.admin.json("POST", "/api/admin/students", {"batch_id": self.batch, "text": "S3, Chitra, 2008-01-02, own-pass-3"})
         self.assertEqual(st, 200, out)
         self.assertEqual(self.admin.json("POST", f"/api/admin/batches/{self.batch}/default-password")[0], 200)
-        _k, st, me = self.login("S3", "batch-pass")
+        _k, st, me = self.login("S3", "batch-pass", "2008-01-02")
         self.assertEqual((st, me["student"]["must_change"]), (200, True))
         # an admin setting one student's own password clears it
         conn = tenancy.connect("aaa")
@@ -256,7 +256,7 @@ class DefaultPasswordTests(ServerCase):
         conn.close()
         st, out = self.admin.json("POST", f"/api/admin/students/{sid}/password", {"password": "chitra-new"})
         self.assertEqual(st, 200, out)
-        _k, st, me = self.login("S3", "chitra-new")
+        _k, st, me = self.login("S3", "chitra-new", "2008-01-02")
         self.assertEqual((st, me["student"]["must_change"]), (200, False))
 
     def test_student_session_tokens_are_hashes(self):
@@ -273,7 +273,7 @@ class DefaultPasswordTests(ServerCase):
         conn.close()
 
     def test_students_already_on_the_default_are_asked_after_the_update(self):
-        self.admin.json("POST", "/api/admin/students", {"batch_id": self.batch, "text": "S5, Esha\nS6, Farid, own-pass-6"})
+        self.admin.json("POST", "/api/admin/students", {"batch_id": self.batch, "text": "S5, Esha, 2008-03-03\nS6, Farid, own-pass-6"})
         conn = tenancy.connect("aaa")
         conn.execute("ALTER TABLE students DROP COLUMN must_change")  # as a database from before the change
         conn.execute("INSERT INTO student_sessions (token, student_id, created_at) "

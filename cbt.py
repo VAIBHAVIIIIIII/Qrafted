@@ -237,6 +237,11 @@ def apply_default_password(conn, batch_id):
     if not pw:
         raise CbtError("Set a default password first.")
     ids = [r[0] for r in conn.execute("SELECT id FROM students WHERE batch_id = ?", (int(batch_id),))]
+    no_dob = conn.execute("SELECT COUNT(*) FROM students WHERE batch_id = ? AND (dob IS NULL OR dob = '')",
+                          (int(batch_id),)).fetchone()[0]
+    if no_dob:
+        raise CbtError(f"{no_dob} student{'s have' if no_dob != 1 else ' has'} no date of birth. Add the dates first: "
+                       "with only a shared password, a classmate could sign in as them.")
     for sid in ids:  # a shared password: each student picks their own at the next sign-in
         conn.execute("UPDATE students SET pw_salt = ?, pw_hash = ?, must_change = 1 WHERE id = ?", (pw[0], pw[1], sid))
         conn.execute("DELETE FROM student_sessions WHERE student_id = ?", (sid,))
@@ -369,6 +374,9 @@ def add_students(conn, batch_id, rows):
         password = str(r.get("password") or "").strip()
         if password and len(password) < 6:
             raise CbtError(f"The password for {roll} must have at least 6 characters.")
+        if not password and default and not dob:
+            raise CbtError(f"{roll}: add a date of birth. Students on the shared default password sign in with it, "
+                           "so a classmate could otherwise use the roll number and that password.")
         out.append((roll, name, dob, password))
     result = []
     for roll, name, dob, password in out:
@@ -398,6 +406,13 @@ def set_student_password(conn, student_id, password=None):
 def must_change(student):
     """True while a student still has the shared default password and has not picked their own."""
     return bool(student["must_change"]) if "must_change" in student.keys() else False
+
+
+def needs_dob(student):
+    """True for a student on the shared default password with no date of birth on file: the roll number and the shared
+    password are all a classmate would need, so such a student cannot sign in until the institute adds the date."""
+    keys = student.keys()
+    return "must_change" in keys and "dob" in keys and bool(student["must_change"]) and not student["dob"]
 
 
 def change_own_password(conn, student, password, keep_token_hash=None):

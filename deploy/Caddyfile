@@ -21,6 +21,15 @@ https:// {
 	@internal path /api/internal/*
 	respond @internal 404
 
+	# The owner panel switches every institute's licence. Let only your own address reach it: remove the #
+	# at the start of each of the five lines below and put your address in place of 203.0.113.7 (see docs/SECURITY.md; behind Cloudflare
+	# use Cloudflare Access for these two paths instead).
+	# @owner_blocked {
+	# 	path /owner /api/owner/*
+	# 	not remote_ip 203.0.113.7
+	# }
+	# respond @owner_blocked 404
+
 	# PDFs and Word files up to 40 MB (imports.py)
 	request_body {
 		max_size 45MB

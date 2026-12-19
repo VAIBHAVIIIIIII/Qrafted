@@ -3335,15 +3335,22 @@ def student_login(ctx):
     roll, password = str(ctx.body.get("roll", "")).strip(), str(ctx.body.get("password", ""))
     dob = str(ctx.body.get("dob", ""))
     ratelimit.LIMITER.hit("student_login_ip", ctx.ip)
-    ratelimit.LIMITER.hit("student_login_user", (ctx.institute["slug"] if ctx.institute else "", roll.lower()))
+    who = (ctx.institute["slug"] if ctx.institute else "", roll.lower())
+    ratelimit.LIMITER.hit("student_login_user", who + (ctx.ip,))  # blocks only this address: nobody can lock a classmate out
+    if ratelimit.LIMITER.over("student_login_user_fail", who):  # many wrong tries from many addresses: slow, never blocked
+        time.sleep(ratelimit.SLOW_SECONDS)
     if not ctx.conn:
         raise ApiError(400, "Open the test page from your institute's address, or type the institute code.")
     row = cbt.check_student_login(ctx.conn, roll, password, dob)
     if not row:
+        ratelimit.LIMITER.note("student_login_user_fail", who)
         time.sleep(0.3)
         raise ApiError(401, "Wrong roll number, password or date of birth.")
     if row["paused"]:
         raise ApiError(403, "Your account is paused. Ask your institute.")
+    if cbt.needs_dob(row):
+        raise ApiError(403, "Your date of birth is not on file yet, so you cannot sign in with the shared password. "
+                            "Ask your institute to add it.")
     token = secrets.token_urlsafe(32)
     with cbt.write_turn(ctx.conn):
         ctx.conn.execute("DELETE FROM student_sessions WHERE created_at < ?", (time.time() - STUDENT_TTL,))
@@ -3476,7 +3483,7 @@ class Handler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         self.peer = self.client_address[0] if self.client_address else ""
         self.forwarded = self.headers.get("X-Forwarded-For", "")
-        self.ip = ratelimit.client_ip(self.peer, self.forwarded)
+        self.ip = ratelimit.client_ip(self.peer, self.forwarded, self.headers.get("CF-Connecting-IP"))
         try:
             if parsed.path.startswith(("/api/cbt/s/", "/api/cbt/fig/")):  # students in a test: their own limits
                 self.handle_student(method, parsed.path, parse_qs(parsed.query))

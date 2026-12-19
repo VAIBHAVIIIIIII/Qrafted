@@ -25,7 +25,12 @@ DEFAULTS = {
     # online tests: a whole school can sit a test behind one address, so students are limited one by one
     "student_ip": (30000, 60),          # every student request from one address
     "student_login_ip": (3000, 300),    # student sign-ins from one address in 5 minutes (1000 students and retries)
-    "student_login_user": (10, 900),    # sign-in attempts for one roll number in 15 minutes
+    # sign-in attempts for one roll number from one address in 15 minutes. Counted per address, so a classmate
+    # typing wrong passwords on someone's roll number blocks only their own address, never the real student.
+    "student_login_user": (10, 900),
+    # wrong passwords for one roll number from all addresses in 15 minutes: past this, sign-ins for that roll number
+    # are slowed down (SLOW_SECONDS), never blocked
+    "student_login_user_fail": (30, 900),
     "student": (300, 60),               # requests from one signed-in student
     "cbt_fig_ip": (60000, 60),          # test pictures from one address
 }
@@ -118,13 +123,31 @@ class Limiter:
 LIMITER = Limiter()
 
 
-def client_ip(peer, forwarded_for):
+# Cloudflare's published address ranges (https://www.cloudflare.com/ips). Only a request that really came from one of
+# these may name the visitor in CF-Connecting-IP; from anywhere else that header is just something the client typed.
+CLOUDFLARE_NETWORKS = tuple(ipaddress.ip_network(n) for n in (
+    "173.245.48.0/20", "103.21.244.0/22", "103.22.200.0/22", "103.31.4.0/22", "141.101.64.0/18", "108.162.192.0/18",
+    "190.93.240.0/20", "188.114.96.0/20", "197.234.240.0/22", "198.41.128.0/17", "162.158.0.0/15", "104.16.0.0/13",
+    "104.24.0.0/14", "172.64.0.0/13", "131.0.72.0/22",
+    "2400:cb00::/32", "2606:4700::/32", "2803:f800::/32", "2405:b500::/32", "2405:8100::/32", "2a06:98c0::/29",
+    "2c0f:f248::/32"))
+
+
+def client_ip(peer, forwarded_for, cf_connecting_ip=None):
     """The address to count. Behind the reverse proxy (QRAFTED_TRUST_PROXY=1, request from this machine) it is the
-    last address in X-Forwarded-For, the one the proxy added; anything before it could have been sent by the client."""
+    last address in X-Forwarded-For, the one the proxy added; anything before it could have been sent by the client.
+    With Cloudflare in front as well (QRAFTED_CLOUDFLARE=1) that last address is Cloudflare's own, so when it falls in
+    Cloudflare's published ranges the visitor is the address Cloudflare put in CF-Connecting-IP."""
     if os.environ.get("QRAFTED_TRUST_PROXY") == "1" and peer in ("127.0.0.1", "::1") and forwarded_for:
         last = forwarded_for.split(",")[-1].strip()
         try:
-            return str(ipaddress.ip_address(last))
+            seen = ipaddress.ip_address(last)
         except ValueError:
             return peer
+        if os.environ.get("QRAFTED_CLOUDFLARE") == "1" and cf_connecting_ip and any(seen in net for net in CLOUDFLARE_NETWORKS):
+            try:
+                return str(ipaddress.ip_address(cf_connecting_ip.strip()))
+            except ValueError:
+                pass
+        return str(seen)
     return peer
