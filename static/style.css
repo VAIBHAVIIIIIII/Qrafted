@@ -1427,3 +1427,10 @@ button.vb-tile:hover { border-color: var(--teal); transform: translateY(-2px); }
 .math-edit .katex, .math-edit .katex-error { cursor: pointer; border-radius: .25rem; }
 .math-edit .katex:hover, .math-edit .katex-error:hover { outline: 1px dashed var(--accent); outline-offset: 2px; }
 math-field { color: inherit; background: var(--paper); }
+
+/* Owner page: the tier's features, one ticked row each */
+.tier-features { display: grid; gap: .5rem; margin: .25rem 0 1rem; }
+.tier-feature { display: flex; gap: .6rem; align-items: flex-start; padding: .6rem .8rem; border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--paper); }
+.tier-feature input { margin-top: .3rem; }
+.tier-feature > span { display: flex; flex-direction: column; }
+.tier-feature:has(input:checked) { border-color: var(--teal); background: var(--tint-red); }

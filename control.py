@@ -12,6 +12,15 @@ Licence rules (all dates are Asia/Kolkata calendar days; `valid_until` is the la
 
 A renewal banner shows from 30 days before `valid_until` until the licence is locked.
 
+Tiers and features: what an institute may do besides its exams. Each feature can be on or off per institute:
+    questions   add, edit and upload its own questions (PDF, Word, photo, CSV) into its banks
+    papers      make papers and scheduled tests from its banks and the PYQ library
+    cbt         online tests: students, test settings, students sitting the test, their own score
+    analysis    the results panel, each student's analysis, rank lists, marks over time and paper-test marks
+A tier (Starter, Standard, Pro) is a preset of features. The owner picks a tier and can then turn single features on
+or off; the licence keeps the features themselves (`features`, a JSON list) and the tier it started from (`tier`,
+'custom' once the features differ from every preset). Institutes from before tiers keep every feature (Pro).
+
 Monthly test cap: `paper_cap` is how many finished tests each exam may have in a calendar month (IST). A test counts
 once, when its first paper is finalized: the papers of one scheduled test (one per subject) count as one, a paper made
 without a test counts alone. NULL means no limit. New institutes start at DEFAULT_PAPER_CAP; the owner sets it per
@@ -46,6 +55,22 @@ RENEWAL_NOTICE_DAYS = 30
 DEFAULT_READ_ONLY_DAYS = 7
 DEFAULT_RETENTION_DAYS = int(os.environ.get("QRAFTED_RETENTION_DAYS") or 90)
 OWNER_SESSION_TTL = 12 * 3600
+FEATURES = ("questions", "papers", "cbt", "analysis")
+FEATURE_NAMES = {"questions": "Add questions", "papers": "Make papers", "cbt": "Online tests (CBT)",
+                 "analysis": "Results and analysis"}
+FEATURE_NOTES = {"questions": "Their own question banks: add, edit and upload past papers and notes.",
+                 "papers": "Generate papers and schedule tests from their banks and the PYQ library.",
+                 "cbt": "Students sign in and sit tests online; each sees their own score.",
+                 "analysis": "Results panel, each student's analysis, rank lists, marks over time and paper-test marks."}
+TIERS = {
+    "starter": {"name": "Starter", "features": ["papers"],
+                "note": "Papers from the PYQ library for their licensed exams."},
+    "standard": {"name": "Standard", "features": ["questions", "papers"],
+                 "note": "Adds their own question banks and uploads."},
+    "pro": {"name": "Pro", "features": ["questions", "papers", "cbt", "analysis"],
+            "note": "Adds online tests and results analysis."},
+}
+DEFAULT_TIER = "pro"
 DEFAULT_PAPER_CAP = 20  # finished tests per exam per month for a new institute (the pricing plan's allowance)
 CAP_WARN_LEFT = 3  # the banner shows once this many or fewer are left
 
@@ -66,6 +91,8 @@ CREATE TABLE IF NOT EXISTS licences (
     grace_full_days INTEGER NOT NULL DEFAULT 0,
     read_only_days INTEGER NOT NULL DEFAULT 7,
     retention_days INTEGER NOT NULL DEFAULT 90,
+    tier TEXT NOT NULL DEFAULT 'pro',
+    features TEXT NOT NULL DEFAULT '["questions", "papers", "cbt", "analysis"]',
     updated_at REAL NOT NULL DEFAULT (strftime('%s', 'now'))
 );
 CREATE TABLE IF NOT EXISTS entitlements (
@@ -145,6 +172,11 @@ def init(conn):
     if "paper_cap" not in {r[1] for r in conn.execute("PRAGMA table_info(licences)")}:
         # institutes from before the cap keep making papers without a limit until the owner sets one
         conn.execute("ALTER TABLE licences ADD COLUMN paper_cap INTEGER")
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(licences)")}
+    if "tier" not in cols:  # institutes from before tiers keep every feature they had: Pro
+        conn.execute("ALTER TABLE licences ADD COLUMN tier TEXT NOT NULL DEFAULT 'pro'")
+    if "features" not in cols:
+        conn.execute("ALTER TABLE licences ADD COLUMN features TEXT NOT NULL DEFAULT '%s'" % json.dumps(list(FEATURES)))
     conn.commit()
 
 
@@ -153,6 +185,49 @@ def clean_access(access):
     if access not in ACCESS:
         raise ControlError("The package is one of: " + ", ".join(a["name"] for a in ACCESS.values()) + ".")
     return access
+
+
+def clean_features(features):
+    """A list of feature codes, in FEATURES order. Accepts a list or a comma-separated string; empty is allowed."""
+    if features is None:
+        return None
+    if isinstance(features, str):
+        features = [f for f in features.replace(" ", "").split(",") if f]
+    if not isinstance(features, (list, tuple)):
+        raise ControlError("Features are a list: " + ", ".join(FEATURES) + ".")
+    wanted = {str(f).strip().lower() for f in features}
+    bad = sorted(wanted - set(FEATURES))
+    if bad:
+        raise ControlError("Unknown feature: " + ", ".join(bad) + ". Use " + ", ".join(FEATURES) + ".")
+    return [f for f in FEATURES if f in wanted]
+
+
+def tier_of(features):
+    """The tier whose preset is exactly these features, else 'custom'."""
+    for key, tier in TIERS.items():
+        if tier["features"] == list(features):
+            return key
+    return "custom"
+
+
+def tier_and_features(tier=None, features=None):
+    """(tier, features) from what the owner sent: features win when given; a tier alone uses its preset."""
+    features = clean_features(features)
+    if features is None:
+        tier = str(tier or DEFAULT_TIER).strip().lower()
+        if tier not in TIERS:
+            raise ControlError("The tier is one of: " + ", ".join(t["name"] for t in TIERS.values()) + ".")
+        features = list(TIERS[tier]["features"])
+    return tier_of(features), features
+
+
+def stored_features(value):
+    """The features column as a list (a bad or missing value counts as every feature, as before tiers)."""
+    try:
+        got = json.loads(value) if isinstance(value, str) else value
+        return [f for f in FEATURES if f in set(got or [])] if isinstance(got, list) else list(FEATURES)
+    except (TypeError, ValueError):
+        return list(FEATURES)
 
 
 def exams_for(access, exams):
@@ -199,7 +274,12 @@ def licence_state(lic, today=None):
         state = "locked"
     days_left = (valid_until - today).days
     access = lic["access"] if "access" in _keys(lic) and lic["access"] in ACCESS else "full"
+    features = stored_features(lic["features"]) if "features" in _keys(lic) else list(FEATURES)
+    tier = tier_of(features)
     return {
+        "features": features,
+        "tier": tier,
+        "tier_name": TIERS[tier]["name"] if tier in TIERS else "Custom",
         "state": state,
         "plan": lic["plan"],
         "access": access,
@@ -226,7 +306,7 @@ def institute(conn, slug, today=None):
         return None
     row = conn.execute(
         "SELECT i.id, i.slug, i.name, i.contact, i.created_at, l.plan, l.access, l.valid_until, l.status, l.grace_full_days, "
-        "l.read_only_days, l.retention_days, l.paper_cap FROM institutes i JOIN licences l ON l.institute_id = i.id WHERE i.slug = ?",
+        "l.read_only_days, l.retention_days, l.paper_cap, l.tier, l.features FROM institutes i JOIN licences l ON l.institute_id = i.id WHERE i.slug = ?",
         (slug,)).fetchone()
     if not row:
         return None
@@ -234,7 +314,8 @@ def institute(conn, slug, today=None):
     lic["exams"] = exams_of(conn, row["id"])
     return {"id": row["id"], "slug": row["slug"], "name": row["name"], "contact": row["contact"],
             "created_at": row["created_at"], "licence": licence_state(lic, today),
-            "settings": {k: row[k] for k in ("plan", "access", "valid_until", "status", "grace_full_days", "read_only_days", "retention_days", "paper_cap")},
+            "settings": dict({k: row[k] for k in ("plan", "access", "valid_until", "status", "grace_full_days", "read_only_days",
+                                                  "retention_days", "paper_cap")}, features=stored_features(row["features"])),
             "tests_month": tests_month(conn, row["id"], row["paper_cap"], today)}
 
 
@@ -262,7 +343,7 @@ def _log(conn, institute_id, actor, action, detail):
 
 
 def add_institute(conn, slug, name, valid_until, exams, plan="yearly", actor="system", contact="", access="full",
-                  paper_cap=DEFAULT_PAPER_CAP):
+                  paper_cap=DEFAULT_PAPER_CAP, tier=DEFAULT_TIER, features=None):
     """Record a new institute and its licence (the caller creates the database file)."""
     if not tenancy.valid_slug(slug):
         raise ControlError("Institute codes use 2 to 32 lower-case letters, digits or dashes, and some words are reserved.")
@@ -276,12 +357,14 @@ def add_institute(conn, slug, name, valid_until, exams, plan="yearly", actor="sy
         raise ControlError("That institute code is taken.")
     iid = conn.execute("INSERT INTO institutes (slug, name, contact) VALUES (?, ?, ?)", (slug, name, str(contact or "")[:200])).lastrowid
     paper_cap = clean_cap(paper_cap)
-    conn.execute("INSERT INTO licences (institute_id, plan, access, valid_until, read_only_days, retention_days, paper_cap) "
-                 "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                 (iid, str(plan or "yearly")[:40], access, valid_until, DEFAULT_READ_ONLY_DAYS, DEFAULT_RETENTION_DAYS, paper_cap))
+    tier, features = tier_and_features(tier, features)
+    conn.execute("INSERT INTO licences (institute_id, plan, access, valid_until, read_only_days, retention_days, paper_cap, "
+                 "tier, features) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                 (iid, str(plan or "yearly")[:40], access, valid_until, DEFAULT_READ_ONLY_DAYS, DEFAULT_RETENTION_DAYS, paper_cap,
+                  tier, json.dumps(features)))
     conn.executemany("INSERT INTO entitlements (institute_id, exam) VALUES (?, ?)", [(iid, e) for e in exams])
     _log(conn, iid, actor, "create", {"valid_until": valid_until, "exams": exams, "plan": plan, "access": access,
-                                      "paper_cap": paper_cap})
+                                      "paper_cap": paper_cap, "tier": tier, "features": features})
     return iid
 
 
@@ -294,7 +377,7 @@ def _iid(conn, slug):
 
 def update_licence(conn, slug, changes, actor="system"):
     """Change any of plan, access, valid_until, status, grace_full_days, read_only_days, retention_days, paper_cap,
-    exams, name. paper_cap: a whole number of tests per exam a month, or empty / 0 for no limit.
+    tier, features, exams, name. A tier alone sets that tier's features; features (a list) set them one by one. paper_cap: a whole number of tests per exam a month, or empty / 0 for no limit.
     A JEE, MHT CET or NEET package always has that package's exams, whatever exams are sent."""
     iid = _iid(conn, slug)
     sets, args, done = [], [], {}
@@ -334,6 +417,13 @@ def update_licence(conn, slug, changes, actor="system"):
             sets.append("paper_cap = ?")
             args.append(cap)
             done["paper_cap"] = cap
+    if changes.get("tier") or changes.get("features") is not None:
+        tier, features = tier_and_features(changes.get("tier"), changes.get("features"))
+        old = stored_features(conn.execute("SELECT features FROM licences WHERE institute_id = ?", (iid,)).fetchone()[0])
+        if features != old:
+            sets += ["tier = ?", "features = ?"]
+            args += [tier, json.dumps(features)]
+            done.update(tier=tier, features=features)
     if sets:
         conn.execute(f"UPDATE licences SET {', '.join(sets)}, updated_at = ? WHERE institute_id = ?", args + [time.time(), iid])
     if changes.get("exams") is not None:
@@ -367,6 +457,12 @@ def extend(conn, slug, days, actor="system", today=None):
                  (new, time.time(), iid))
     _log(conn, iid, actor, "extend", {"days": days, "from": current.isoformat(), "to": new})
     return new
+
+
+def has_feature(inst, *features):
+    """True when the institute (control.institute(...)) has at least one of these features."""
+    have = set(((inst or {}).get("licence") or {}).get("features") or FEATURES)
+    return bool(have & set(features))
 
 
 def list_institutes(conn, today=None, usage_days=30):

@@ -92,6 +92,67 @@ class Route:
     def __init__(self, method, pattern, role, fn, raw, access, usage):
         self.method, self.pattern, self.role, self.fn, self.raw = method, re.compile("^" + pattern + "$"), role, fn, raw
         self.access, self.usage = access, usage
+        self.source = pattern
+
+    @property
+    def features(self):
+        return _FEATURE_OF.get((self.method, self.source))
+
+
+# Which routes need which feature of the institute's tier (control.FEATURES). A route listed here works only when the
+# institute has at least one of the features named; everything else (viewing banks, papers already made, printing,
+# people, batches) works on every tier. Checked on the server for every request, like the licence.
+FEATURE_ROUTES = {
+    "questions": [
+        ("POST", r"/api/ws/(\d+)/questions"), ("PUT", r"/api/ws/(\d+)/questions/(\d+)"),
+        ("DELETE", r"/api/ws/(\d+)/questions/(\d+)"), ("POST", r"/api/ws/(\d+)/questions/delete"),
+        ("POST", r"/api/ws/(\d+)/questions/(\d+)/error-bank"), ("POST", r"/api/ws/(\d+)/review"),
+        ("POST", r"/api/ws/(\d+)/star"), ("POST", r"/api/ws/(\d+)/passages"), ("PUT", r"/api/ws/(\d+)/passages/(\d+)"),
+        ("DELETE", r"/api/ws/(\d+)/passages/(\d+)"), ("POST", r"/api/ws/(\d+)/import"),
+        ("POST", r"/api/ws/(\d+)/questions/topic"), ("POST", r"/api/ws/(\d+)/sort"), ("POST", r"/api/ws/(\d+)/restore"),
+        ("POST", r"/api/ws/(\d+)/solution-draft"), ("POST", r"/api/ws/(\d+)/tag-difficulty"),
+        ("GET", r"/api/ws/(\d+)/imports"), ("POST", r"/api/ws/(\d+)/imports"), ("POST", r"/api/imports/(\d+)/file"),
+        ("POST", r"/api/imports/(\d+)/extract"), ("POST", r"/api/imports/(\d+)/read"),
+        ("GET", r"/api/imports/(\d+)/progress"), ("GET", r"/api/imports/(\d+)"), ("GET", r"/api/imports/(\d+)/source/(\d+)"),
+        ("GET", r"/api/imports/(\d+)/diagram-source/(\d+)"), ("POST", r"/api/imports/(\d+)/diagram-lasso"),
+        ("POST", r"/api/imports/(\d+)/remove-auto-crop"), ("POST", r"/api/imports/(\d+)/save"),
+        ("POST", r"/api/imports/(\d+)/skip"), ("DELETE", r"/api/imports/(\d+)"), ("POST", r"/api/ws/(\d+)/figures"),
+        ("PUT", r"/api/figures/(\d+)/scale"), ("PUT", r"/api/figures/(\d+)/whole"), ("POST", r"/api/imports/(\d+)/figure"),
+    ],
+    "papers": [
+        ("POST", r"/api/ws/(\d+)/generate"), ("POST", r"/api/papers/(\d+)/replace"),
+        ("GET", r"/api/papers/(\d+)/items/(\d+)/candidates"), ("POST", r"/api/papers/(\d+)/finalize"),
+        ("POST", r"/api/papers/(\d+)/request-review"), ("POST", r"/api/papers/(\d+)/review"),
+        ("POST", r"/api/admin/exams"), ("POST", r"/api/admin/exams/import"), ("POST", r"/api/admin/exams/import-file"),
+    ],
+    "cbt": [
+        ("GET", r"/api/admin/cbt"), ("POST", r"/api/admin/exams/(\d+)/cbt"), ("GET", r"/api/admin/cbt/(\d+)"),
+        ("PUT", r"/api/admin/cbt/(\d+)"), ("POST", r"/api/admin/cbt/(\d+)/recopy"), ("DELETE", r"/api/admin/cbt/(\d+)"),
+    ],
+    "analysis": [
+        ("GET", r"/api/admin/cbt/(\d+)/results"), ("GET", r"/api/admin/cbt/(\d+)/students/(\d+)"),
+        ("GET", r"/api/admin/cbt/(\d+)/ranklist\.csv"), ("GET", r"/api/admin/students/(\d+)/profile"),
+        ("GET", r"/api/admin/batches/(\d+)/paper-tests"), ("POST", r"/api/admin/batches/(\d+)/paper-tests"),
+        ("GET", r"/api/admin/paper-tests/(\d+)"), ("PUT", r"/api/admin/paper-tests/(\d+)"),
+        ("DELETE", r"/api/admin/paper-tests/(\d+)"),
+    ],
+    # students are needed for online tests and for paper-test marks alike
+    ("cbt", "analysis"): [
+        ("GET", r"/api/admin/students"), ("PUT", r"/api/admin/students/default-password"),
+        ("POST", r"/api/admin/batches/(\d+)/default-password"), ("POST", r"/api/admin/students"),
+        ("PUT", r"/api/admin/students/(\d+)"), ("POST", r"/api/admin/students/(\d+)/password"),
+        ("DELETE", r"/api/admin/students/(\d+)"),
+    ],
+}
+_FEATURE_OF = {(m, p): (k if isinstance(k, tuple) else (k,)) for k, pairs in FEATURE_ROUTES.items() for m, p in pairs}
+
+
+def feature_check(inst, features):
+    """Raise unless the institute's tier includes at least one of these features."""
+    if features and inst and not control.has_feature(inst, *features):
+        names = " or ".join(control.FEATURE_NAMES[f] for f in features)
+        raise ApiError(403, f"{names} is not part of {inst['name']}'s plan. The institute admin can ask Qrafted to add it.",
+                       code="feature_off")
 
 
 def route(method, pattern, role="any", raw=False, access=None, usage=None):
@@ -496,6 +557,8 @@ def licence_json(inst, signed_in=True):
                                "days_left", "renewal_banner")}
     out.update(access=lic.get("access", "full"), access_name=lic.get("access_name", "Full access"),
                custom_patterns=lic.get("custom_patterns", True),
+               features=lic.get("features", list(control.FEATURES)), tier=lic.get("tier", control.DEFAULT_TIER),
+               tier_name=lic.get("tier_name", "Pro"),
                tests_month=inst.get("tests_month") if signed_in else None)
     return out
 
@@ -2376,7 +2439,9 @@ def owner_me(ctx):
     u = ctx.user
     return {"owner": {k: u[k] for k in ("id", "username", "name")} if u else None,
             "exams": [{"code": c, "name": control.EXAM_NAMES[c]} for c in control.EXAMS],
-            "access": [{"code": k, "name": v["name"], "exams": v["exams"], "note": v["note"]} for k, v in control.ACCESS.items()]}
+            "access": [{"code": k, "name": v["name"], "exams": v["exams"], "note": v["note"]} for k, v in control.ACCESS.items()],
+            "features": [{"code": f, "name": control.FEATURE_NAMES[f], "note": control.FEATURE_NOTES[f]} for f in control.FEATURES],
+            "tiers": [{"code": k, "name": v["name"], "features": v["features"], "note": v["note"]} for k, v in control.TIERS.items()]}
 
 
 @route("GET", r"/api/owner/backup", role="owner")
@@ -2623,7 +2688,8 @@ def owner_add_institute(ctx):
     control.add_institute(ctx.conn, slug, b.get("name"), b.get("valid_until"), b.get("exams") or [],
                           b.get("plan") or "yearly", actor=ctx.user["username"], contact=b.get("contact") or "",
                           access=b.get("access") or "full",
-                          paper_cap=b.get("paper_cap", control.DEFAULT_PAPER_CAP))
+                          paper_cap=b.get("paper_cap", control.DEFAULT_PAPER_CAP),
+                          tier=b.get("tier") or control.DEFAULT_TIER, features=b.get("features"))
     password = tenancy.create(slug, admin_username, admin_password or None, str(b.get("admin_name") or "Institute admin")[:80])
     return {"slug": slug, "admin_username": admin_username, "admin_password": None if admin_password else password}
 
@@ -3270,6 +3336,8 @@ class Handler(BaseHTTPRequestHandler):
             if rt.fn is api_logout:
                 return self.send_json({"ok": True}, 200, ("clear", None), device_cookie=("clear", None))
             raise ApiError(402, locked_message(inst), code="locked")
+        if inst:
+            feature_check(inst, rt.features)
         if state == "read_only" and rt.access == "write":
             raise ApiError(403, f"The subscription ended on {inst['licence']['valid_until']}. Until "
                                 f"{inst['licence']['read_only_until']} you can view and export, but not add or generate. "
@@ -3348,6 +3416,9 @@ class Handler(BaseHTTPRequestHandler):
             raise ApiError(401, "Sign in first.", code="signed_out")
         if inst and inst["licence"]["state"] == "locked":
             raise ApiError(402, "Online tests are paused for this institute. Please ask your institute.", code="locked")
+        if inst and not control.has_feature(inst, "cbt") and rt.fn not in (student_logout, student_me):
+            raise ApiError(403, "Online tests are not part of this institute's plan. Please ask your institute.",
+                           code="feature_off")
         with STUDENT_WORK:
             result, cookie = self.student_work(rt, mt, slug, token, body, query, raw_body, inst)
         self.send_result(result, cookie, STUDENT_COOKIE)

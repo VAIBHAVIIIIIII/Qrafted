@@ -183,7 +183,10 @@ const PERM_NAMES = { questions: 'Add and delete questions', review_questions: 'R
   generate: 'Generate papers', print: 'Print' };
 const PERM_SHORT = { questions: 'Add', review_questions: 'Review questions', review_papers: 'Review papers', generate: 'Generate', print: 'Print' };
 const VIEW_BANK = ['questions', 'review_questions', 'review_papers', 'generate'];
-const can = (ws, perm) => !!(ws && ws.perms && ws.perms.includes(perm));
+// The institute's tier (set by Qrafted on the owner page) can leave out features; the server refuses them too.
+const feature = (f) => { const l = state.licence; return !l || !Array.isArray(l.features) || l.features.includes(f); };
+const FEATURE_OF_PERM = { questions: 'questions', review_questions: 'questions', generate: 'papers', review_papers: 'papers' };
+const can = (ws, perm) => !!(ws && ws.perms && ws.perms.includes(perm)) && (!FEATURE_OF_PERM[perm] || feature(FEATURE_OF_PERM[perm]));
 const canView = (ws) => VIEW_BANK.some((p) => can(ws, p));
 // The institute's logo for the sign-in page and the top bar: the one its admin uploaded (Admin, Printing), else the
 // Qrafted logo (static/brand/logo.png). The server picks it.
@@ -325,9 +328,9 @@ function shell(...content) {
   const menu = u.admin ? [
     h('nav', { class: 'side-group', 'aria-label': 'Main' },
       navLink('#/', 'Home', 'home', hash === '' || hash === '/'),
-      navLink('#/admin/exams', 'Exams', 'calendar', at('admin/exams')),
+      feature('papers') ? navLink('#/admin/exams', 'Exams', 'calendar', at('admin/exams')) : null,
       workLinks(at),
-      navLink('#/admin/tests', 'Online tests', 'check', at('admin/tests')),
+      feature('cbt') ? navLink('#/admin/tests', 'Online tests', 'check', at('admin/tests')) : null,
       navLink('#/banks', 'Banks', 'layers', at('banks') || hash.startsWith('ws/') || at('admin/banks') || at('admin/workspaces') || hash === 'admin', returnedIn(state.workspaces)),
       bankMenu,
       navLink('#/admin/batches', 'Batches', 'cap', at('admin/batches') || at('admin/students') || at('admin/student') || at('admin/marks')),
@@ -341,7 +344,7 @@ function shell(...content) {
     : [h('nav', { class: 'side-group', 'aria-label': 'Main' }, navLink('#/', 'Home', 'home', hash === '' || hash === '/'),
         workLinks(at),
         returnedIn(homeBanks()) ? navLink('#/banks', 'Banks', 'layers', at('banks'), returnedIn(homeBanks())) : null,
-        (u.review || []).length ? navLink('#/students', 'Batches', 'cap', at('students') || at('student') || at('marks')) : null),
+        (u.review || []).length && feature('analysis') ? navLink('#/students', 'Batches', 'cap', at('students') || at('student') || at('marks')) : null),
       section ? h('nav', { class: 'side-group', 'aria-label': section.title },
         h('div', { class: 'side-label' }, section.label), h('div', { class: 'side-title' }, section.title),
         section.items.map((it) => navLink(it.href, it.label, it.icon, it.current, it.badge))) : null,
@@ -4012,8 +4015,8 @@ async function batchDetail(d, b, body) {
         stat(String(b.papers), 'papers made'),
         stat(t ? `${t.average}/${t.max_marks}` : '—', 'last test average')),
       h('div', { class: 'row bh-actions' },
-        b.students ? h('a', { class: 'btn small', href: '#/admin/marks/' + b.id }, 'Paper test marks') : null,
-        t ? h('a', { class: 'btn small', href: '#/admin/tests/' + t.id }, 'Last test results') : null,
+        b.students && feature('analysis') ? h('a', { class: 'btn small', href: '#/admin/marks/' + b.id }, 'Paper test marks') : null,
+        t && feature('analysis') ? h('a', { class: 'btn small', href: '#/admin/tests/' + t.id }, 'Last test results') : null,
         b.can_edit || d.head ? h('button', { class: 'btn small', type: 'button', onclick: () => {
           const dlg = openDialog('Exams ' + b.name + ' sits', h('div', { class: 'stack' }, examTagPicker(d, tagsOf(b), async (codes) => {
             const r = await attempt(() => api('PUT', '/api/admin/batches/' + b.id, { exams: codes }));
@@ -4097,8 +4100,8 @@ function batchCard(d, b) {
       h('div', { class: 'small muted' }, `${b.papers} paper${b.papers === 1 ? '' : 's'} made, ${b.exams_done} exam${b.exams_done === 1 ? '' : 's'} done`)),
     h('div', { class: 'row', style: 'flex-wrap:wrap;gap:.4rem;margin-top:auto' },
       h('a', { class: 'btn small primary', href: '#/admin/batches/' + b.id }, b.students ? 'Open batch' : 'Add students'),
-      t ? h('a', { class: 'btn small', href: '#/admin/tests/' + t.id }, 'Results') : null,
-      b.students ? h('a', { class: 'btn small', href: '#/admin/marks/' + b.id }, 'Paper test marks') : null,
+      t && feature('analysis') ? h('a', { class: 'btn small', href: '#/admin/tests/' + t.id }, 'Results') : null,
+      b.students && feature('analysis') ? h('a', { class: 'btn small', href: '#/admin/marks/' + b.id }, 'Paper test marks') : null,
       b.can_edit ? h('button', { class: 'btn small', type: 'button', onclick: () => renameBatchDialog(b) }, 'Rename') : null,
       b.can_edit && !b.students && !b.papers && !b.upcoming && !b.exams_done
         ? h('button', { class: 'btn small danger', type: 'button', onclick: () => confirm('Remove the batch ' + b.name + '?') && adminCall(() => api('DELETE', '/api/admin/batches/' + b.id), 'Batch removed.') }, 'Remove') : null));
@@ -4315,13 +4318,13 @@ async function viewReview(tab, extra) {
     const rows = b.students.filter((st) => !q || st.name.toLowerCase().includes(q) || String(st.roll).toLowerCase().includes(q));
     put(list, rows.length ? h('table', {}, h('thead', {}, h('tr', {}, h('th', {}, 'Roll'), h('th', {}, 'Name'), h('th'))),
       h('tbody', {}, rows.map((st) => h('tr', {}, h('td', {}, st.roll), h('td', {}, st.name, st.paused ? [' ', chip('Paused', 'warn tiny')] : null),
-        h('td', {}, h('a', { class: 'btn small primary', href: '#/student/' + st.id }, 'View profile'))))))
+        h('td', {}, feature('analysis') ? h('a', { class: 'btn small primary', href: '#/student/' + st.id }, 'View profile') : null)))))
       : h('p', { class: 'muted' }, b.students.length ? 'Nobody matches.' : 'No students in this batch yet.'));
   };
   pick.addEventListener('change', () => { history.replaceState(null, '', '#/students/' + pick.value); paint(); });
   search.addEventListener('input', paint);
   body.append(h('div', { class: 'row', style: 'gap:.6rem;flex-wrap:wrap;margin-bottom:.8rem' }, pick, search,
-    h('a', { class: 'btn small', href: '#/marks/' + pick.value, onclick: (e) => { e.currentTarget.href = '#/marks/' + pick.value; } }, 'Paper test marks')), list);
+    feature('analysis') ? h('a', { class: 'btn small', href: '#/marks/' + pick.value, onclick: (e) => { e.currentTarget.href = '#/marks/' + pick.value; } }, 'Paper test marks') : null), list);
   paint();
 }
 

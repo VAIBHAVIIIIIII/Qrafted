@@ -2,7 +2,7 @@
 // The platform owner's screens: institutes, licences, usage and the shared PYQ library. Nothing here reaches an
 // institute's own questions or papers.
 const app = document.getElementById('app');
-const ostate = { owner: null, exams: [], access: [], institutes: [], today: '' };
+const ostate = { owner: null, exams: [], access: [], features: [], tiers: [], institutes: [], today: '' };
 const STATE_LABEL = { active: 'Active', read_only: 'Read-only', locked: 'Locked' };
 const STATE_CLASS = { active: 'fresh', read_only: 'set_aside', locked: 'warn' };
 
@@ -104,6 +104,38 @@ function examBoxes(selected) {
   };
 }
 
+// The tier: a preset of features (Starter, Standard, Pro). Picking a tier ticks its features; ticking a feature by
+// hand turns the tier into Custom. What is saved is the features themselves.
+function tierPicker(features) {
+  const boxes = ostate.features.map((f) => {
+    const box = h('input', { type: 'checkbox', value: f.code });
+    box.checked = features.includes(f.code);
+    return { code: f.code, box, el: h('label', { class: 'tier-feature' }, box, h('span', {}, h('strong', {}, f.name), h('span', { class: 'hint' }, f.note))) };
+  });
+  const pick = h('select', {}, ostate.tiers.map((t) => h('option', { value: t.code }, t.name)), h('option', { value: 'custom' }, 'Custom'));
+  const note = h('p', { class: 'hint' });
+  const value = () => boxes.filter((b) => b.box.checked).map((b) => b.code);
+  const match = () => {
+    const now = value().join(',');
+    const t = ostate.tiers.find((x) => x.features.join(',') === now);
+    pick.value = t ? t.code : 'custom';
+    note.textContent = t ? t.note : 'Your own mix of features.';
+  };
+  pick.addEventListener('change', () => {
+    const t = ostate.tiers.find((x) => x.code === pick.value);
+    if (t) boxes.forEach((b) => { b.box.checked = t.features.includes(b.code); });
+    match();
+  });
+  boxes.forEach((b) => b.box.addEventListener('change', match));
+  match();
+  return { pick, note, el: h('div', { class: 'tier-features' }, boxes.map((b) => b.el)), value };
+}
+
+function tierLabel(lic) {
+  const names = (lic.features || []).map((c) => (ostate.features.find((f) => f.code === c) || { name: c }).name);
+  return (lic.tier_name || 'Pro') + (lic.tier === 'custom' ? ': ' + (names.join(', ') || 'nothing') : '');
+}
+
 // The monthly test cap: finished tests each exam may have in a calendar month. Empty or 0 means no limit.
 function capInput(value) {
   return h('input', { type: 'number', min: 0, max: 100000, step: 1, value: value == null ? '' : String(value), placeholder: 'No limit' });
@@ -140,6 +172,7 @@ function addDialog() {
   const pkg = packagePicker('full', ostate.exams.map((e) => e.code));
   const exams = pkg.exams;
   const cap = capInput(20);
+  const tier = tierPicker((ostate.tiers.find((t) => t.code === 'pro') || { features: [] }).features);
   const adminUser = h('input', { type: 'text', value: 'admin', autocapitalize: 'none' });
   const adminPass = h('input', { type: 'text', autocomplete: 'off', placeholder: 'Leave empty to generate one' });
   const err = h('div', { class: 'error', role: 'alert' });
@@ -149,7 +182,7 @@ function addDialog() {
     try {
       const res = await api('POST', '/api/owner/institutes', { name: name.value, slug: slug.value, contact: contact.value,
         valid_until: until.value, plan: plan.value, access: pkg.value(), exams: exams.value(), paper_cap: cap.value,
-        admin_username: adminUser.value, admin_password: adminPass.value });
+        features: tier.value(), admin_username: adminUser.value, admin_password: adminPass.value });
       dlg.close();
       await load();
       openDialog('Institute created', h('div', {},
@@ -162,7 +195,9 @@ function addDialog() {
   } },
   h('div', { class: 'grid2' }, field('Institute name', name), field('Institute code', slug, 'Lower-case letters, digits and dashes. Also its subdomain.')),
   h('div', { class: 'grid2' }, field('Valid until (last paid day)', until), field('Billing', plan, 'For example yearly.')),
-  field('Package', pkg.pick), pkg.note, field('Exams', exams.el), field('Tests a month per exam', cap, CAP_HINT), field('Contact', contact),
+  field('Package', pkg.pick), pkg.note, field('Licensed exams', exams.el),
+  field('Tier', tier.pick), tier.note, tier.el,
+  field('Tests a month per exam', cap, CAP_HINT), field('Contact', contact),
   h('div', { class: 'grid2' }, field('First admin username', adminUser), field('First admin password', adminPass)),
   err, h('button', { class: 'btn primary', type: 'submit' }, 'Create institute')));
   name.focus();
@@ -180,6 +215,7 @@ function licenceDialog(inst) {
   const cap = capInput(st.paper_cap);
   const pkg = packagePicker(inst.licence.access, inst.licence.exams);
   const exams = pkg.exams;
+  const tier = tierPicker(inst.licence.features || []);
   const err = h('div', { class: 'error', role: 'alert' });
   const history = h('div', { class: 'small muted' }, 'Loading history...');
   const dlg = openDialog(inst.name, h('div', {},
@@ -191,13 +227,15 @@ function licenceDialog(inst) {
       err.textContent = '';
       try {
         await api('PUT', `/api/owner/institutes/${inst.slug}/licence`, { name: name.value, valid_until: until.value, plan: plan.value,
-          status: status.value, grace_full_days: grace.value, read_only_days: ro.value, retention_days: keep.value, access: pkg.value(), exams: exams.value(), paper_cap: cap.value });
+          status: status.value, grace_full_days: grace.value, read_only_days: ro.value, retention_days: keep.value, access: pkg.value(), exams: exams.value(), paper_cap: cap.value,
+          features: tier.value() });
         dlg.close(); toast('Licence saved.'); load();
       } catch (e) { err.textContent = e.message; }
     } },
     h('div', { class: 'grid2' }, field('Name', name), field('Billing', plan)),
     h('div', { class: 'grid2' }, field('Valid until (last paid day)', until), field('Status', status)),
-    field('Package', pkg.pick), pkg.note, field('Exams', exams.el),
+    field('Package', pkg.pick), pkg.note, field('Licensed exams', exams.el),
+    field('Tier', tier.pick), tier.note, tier.el,
     field('Tests a month per exam', cap, CAP_HINT + ' This month so far: ' + testsSummary(inst.tests_month) + '.'),
     h('div', { class: 'grid2' }, field('Full-access grace days after expiry', grace, 'Default 0.'),
       field('Read-only days after that', ro, 'Default 7.')),
@@ -310,11 +348,12 @@ function viewList() {
     h('p', { class: 'muted' }, `${list.length} institutes: ${count('active')} active, ${count('read_only')} read-only, ${count('locked')} locked. `
       + `Today (IST) is ${ostate.today}. Usage is the last 30 days.`),
     list.length ? h('div', { class: 'card table-wrap', style: 'margin-top:1rem' }, h('table', {},
-      h('thead', {}, h('tr', {}, ['Institute', 'Code', 'Package', 'Valid until', 'State', 'Sign-ins', 'Questions added', 'Papers made', 'Papers final', 'Tests this month', ''].map((t) => h('th', {}, t)))),
+      h('thead', {}, h('tr', {}, ['Institute', 'Code', 'Package', 'Tier', 'Valid until', 'State', 'Sign-ins', 'Questions added', 'Papers made', 'Papers final', 'Tests this month', ''].map((t) => h('th', {}, t)))),
       h('tbody', {}, list.map((i) => h('tr', {},
         h('td', {}, h('strong', {}, i.name), i.contact ? h('div', { class: 'small muted' }, i.contact) : null),
         h('td', {}, h('code', {}, i.slug)),
-        h('td', { class: 'small' }, i.licence.access_name, h('div', { class: 'muted' }, i.licence.exams.join(', '))),
+        h('td', { class: 'small' }, i.licence.access_name, h('div', { class: 'muted' }, i.licence.exams.map(examName).join(', '))),
+        h('td', { class: 'small' }, tierLabel(i.licence)),
         h('td', {}, i.licence.valid_until, h('div', { class: 'small muted' }, i.licence.days_left >= 0 ? `${i.licence.days_left} days left` : `ended ${-i.licence.days_left} days ago`)),
         h('td', {}, h('span', { class: 'chip ' + STATE_CLASS[i.licence.state] }, STATE_LABEL[i.licence.state]),
           i.licence.renewal_banner && i.licence.state === 'active' ? h('div', { class: 'small muted' }, 'Renewal due') : null,
@@ -649,6 +688,8 @@ async function render() {
     ostate.owner = me.owner;
     ostate.exams = me.exams;
     ostate.access = me.access || [];
+    ostate.features = me.features || [];
+    ostate.tiers = me.tiers || [];
   } catch (e) { /* show sign-in */ }
   render();
 })();
