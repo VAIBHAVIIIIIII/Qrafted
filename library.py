@@ -69,6 +69,8 @@ CREATE TABLE IF NOT EXISTS questions (
     shift TEXT NOT NULL DEFAULT '',
     -- a picture that is part of the printed solution (phase 4)
     solution_figure TEXT NOT NULL DEFAULT '',
+    -- 1 = the figure is the whole question as printed (text and diagram): it shows alone, across the full width
+    figure_whole INTEGER NOT NULL DEFAULT 0,
     UNIQUE (subject, text_key)
 );
 CREATE INDEX IF NOT EXISTS idx_lib_pool ON questions (topic_key, qtype, passage_id);
@@ -151,8 +153,15 @@ def open_rw(path=None):
         for col in cols:
             if col not in have:  # a library made before phase 4
                 conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} TEXT NOT NULL DEFAULT ''")
+    if "figure_whole" not in {r[1] for r in conn.execute("PRAGMA table_info(questions)")}:
+        conn.execute("ALTER TABLE questions ADD COLUMN figure_whole INTEGER NOT NULL DEFAULT 0")
     conn.commit()
     return conn
+
+
+def yes(value):
+    """A yes/no column from JSON or CSV: true, 1, yes (any case) count as yes."""
+    return value is True or str(value or "").strip().lower() in ("1", "true", "yes", "y")
 
 
 def col(row, name, default=""):
@@ -165,31 +174,46 @@ def col(row, name, default=""):
 # What a workspace can draw on (all queries take the institute connection with `lib` attached)
 # ----------------------------------------------------------------------------------------------
 
-def pool(conn, ws_id, topic_key, qtype, exam_mask, statuses=("fresh", "used")):
-    """Single library questions of one topic and type for these exams: [{id, difficulty, status}]."""
+def _status(alias, batch_ids):
+    """SQL for a library question's state for these batches (see engine.status_sql), and its arguments."""
+    if not batch_ids:
+        return "'fresh'", []
+    marks = ",".join("?" * len(batch_ids))
+    has = lambda st: (f"EXISTS (SELECT 1 FROM main.library_usage u WHERE u.lib_qid = {alias}.id "  # noqa: E731
+                      f"AND u.batch_id IN ({marks}) AND u.status = '{st}')")
+    return f"(CASE WHEN {has('used')} THEN 'used' WHEN {has('set_aside')} THEN 'set_aside' ELSE 'fresh' END)", list(batch_ids) * 2
+
+
+def pool(conn, ws_id, batch_ids, topic_key, qtype, exam_mask, statuses=("fresh", "used")):
+    """Single library questions of one topic and type for these exams, with their state for these batches:
+    [{id, difficulty, status}]."""
     if not exam_mask or not topic_key or not attached(conn):
         return []
+    expr, args = _status("q", batch_ids)
     rows = conn.execute(
-        "SELECT q.id, q.difficulty, COALESCE(u.status, 'fresh') AS status FROM lib.questions q "
-        "LEFT JOIN library_usage u ON u.lib_qid = q.id AND u.workspace_id = ? "
+        f"SELECT q.id, q.difficulty, {expr} AS status FROM lib.questions q "
         "WHERE q.topic_key = ? AND q.qtype = ? AND q.passage_id IS NULL AND (q.exam_mask & ?) != 0 "
-        # the same question already in the teacher's own bank is taken from the bank, never twice
+        # the same question already in the bank is taken from the bank, never twice
         "AND q.text_key NOT IN (SELECT text_key FROM main.questions WHERE workspace_id = ?)",
-        (ws_id, topic_key, qtype, exam_mask, ws_id)).fetchall()
+        args + [topic_key, qtype, exam_mask, ws_id]).fetchall()
     return [dict(r) for r in rows if r["status"] in statuses]
 
 
-def passage_units(conn, ws_id, topic_key, exam_mask):
+def passage_units(conn, batch_ids, topic_key, exam_mask):
     """[(passage_id, difficulty, status)] like engine.passage_units, for library paragraphs."""
     if not exam_mask or not topic_key or not attached(conn):
         return []
-    out = []
+    expr, args = _status("q", batch_ids)
+    units = {}
     for r in conn.execute(
-            "SELECT p.id, MIN(COALESCE(u.status, 'fresh')) AS lo, MAX(COALESCE(u.status, 'fresh')) AS hi, "
-            "AVG(q.difficulty) AS d FROM lib.passages p JOIN lib.questions q ON q.passage_id = p.id "
-            "LEFT JOIN library_usage u ON u.lib_qid = q.id AND u.workspace_id = ? "
-            "WHERE p.topic_key = ? AND (p.exam_mask & ?) != 0 GROUP BY p.id", (ws_id, topic_key, exam_mask)):
-        out.append((r["id"], max(1, min(3, int(round(r["d"])))), r["lo"] if r["lo"] == r["hi"] else "set_aside"))
+            f"SELECT p.id AS pid, q.difficulty, {expr} AS st FROM lib.passages p JOIN lib.questions q ON q.passage_id = p.id "
+            "WHERE p.topic_key = ? AND (p.exam_mask & ?) != 0", args + [topic_key, exam_mask]):
+        units.setdefault(r["pid"], []).append(r)
+    out = []
+    for pid, rows in sorted(units.items()):
+        states = {r["st"] for r in rows}
+        level = max(1, min(3, int(round(sum(r["difficulty"] for r in rows) / len(rows)))))
+        out.append((pid, level, states.pop() if len(states) == 1 else "set_aside"))
     return out
 
 
@@ -204,18 +228,19 @@ def question(conn, lib_qid):
     return conn.execute("SELECT * FROM lib.questions WHERE id = ?", (lib_qid,)).fetchone()
 
 
-def set_status(conn, ws_id, lib_qids, status, count_use=False):
-    """Record a workspace's use of library questions (used, set aside or fresh again). aside_count restarts."""
-    for qid in lib_qids:
-        conn.execute(
-            "INSERT INTO library_usage (workspace_id, lib_qid, status, aside_count, times_used) VALUES (?, ?, ?, 0, ?) "
-            "ON CONFLICT (workspace_id, lib_qid) DO UPDATE SET status = excluded.status, aside_count = 0, "
-            "times_used = times_used + excluded.times_used", (ws_id, qid, status, 1 if count_use else 0))
+def set_status(conn, batch_ids, lib_qids, status, count_use=False):
+    """Record the batches' use of library questions (used, set aside or fresh again). aside_count restarts."""
+    for b in batch_ids:
+        for qid in lib_qids:
+            conn.execute(
+                "INSERT INTO library_usage (batch_id, lib_qid, status, aside_count, times_used) VALUES (?, ?, ?, 0, ?) "
+                "ON CONFLICT (batch_id, lib_qid) DO UPDATE SET status = excluded.status, aside_count = 0, "
+                "times_used = times_used + excluded.times_used", (b, qid, status, 1 if count_use else 0))
 
 
-def reset_cycle(conn, ws_id, topic_key, qtype):
-    """The topic's round ran out: used library questions of this type become fresh again (qtype 'paragraph' for
-    paragraph questions)."""
+def reset_cycle(conn, batch_ids, topic_key, qtype):
+    """The topic's round ran out: used library questions of this type become fresh again for these batches (qtype
+    'paragraph' for paragraph questions)."""
     if not attached(conn):
         return
     if qtype == "paragraph":
@@ -224,28 +249,30 @@ def reset_cycle(conn, ws_id, topic_key, qtype):
     else:
         sub = "SELECT id FROM lib.questions WHERE topic_key = ? AND qtype = ? AND passage_id IS NULL"
         args = (topic_key, qtype)
-    conn.execute(f"UPDATE library_usage SET status = 'fresh' WHERE workspace_id = ? AND status = 'used' AND lib_qid IN ({sub})",
-                 (ws_id,) + args)
+    for b in batch_ids:
+        conn.execute(f"UPDATE library_usage SET status = 'fresh' WHERE batch_id = ? AND status = 'used' AND lib_qid IN ({sub})",
+                     (b,) + args)
 
 
-def stats(conn, ws_id, exam_mask):
-    """{topic_key: {qtype or 'comprehension': {fresh, used, set_aside, levels}}} for one workspace."""
+def stats(conn, batch_ids, exam_mask):
+    """{topic_key: {qtype or 'comprehension': {fresh, used, set_aside, levels}}} for these batches."""
     out = {}
     if not exam_mask or not attached(conn):
         return out
 
     def slot(key, qtype):
         return out.setdefault(key, {}).setdefault(qtype, {"fresh": 0, "used": 0, "set_aside": 0, "levels": {"1": 0, "2": 0, "3": 0}})
+    expr, args = _status("q", batch_ids)
     for r in conn.execute(
-            "SELECT q.topic_key, q.qtype, q.difficulty, COALESCE(u.status, 'fresh') AS status, COUNT(*) AS n "
-            "FROM lib.questions q LEFT JOIN library_usage u ON u.lib_qid = q.id AND u.workspace_id = ? "
-            "WHERE q.passage_id IS NULL AND (q.exam_mask & ?) != 0 GROUP BY 1, 2, 3, 4", (ws_id, exam_mask)):
+            f"SELECT q.topic_key, q.qtype, q.difficulty, {expr} AS status, COUNT(*) AS n "
+            "FROM lib.questions q WHERE q.passage_id IS NULL AND (q.exam_mask & ?) != 0 GROUP BY 1, 2, 3, 4",
+            args + [exam_mask]):
         s = slot(r["topic_key"], r["qtype"])
         s[r["status"]] += r["n"]
         if r["status"] != "set_aside":
             s["levels"][str(r["difficulty"])] += r["n"]
     for key in {r[0] for r in conn.execute("SELECT DISTINCT topic_key FROM lib.passages WHERE (exam_mask & ?) != 0", (exam_mask,))}:
-        for _, level, status in passage_units(conn, ws_id, key, exam_mask):
+        for _, level, status in passage_units(conn, batch_ids, key, exam_mask):
             s = slot(key, "comprehension")
             s[status] += 1
             if status != "set_aside":
@@ -253,31 +280,34 @@ def stats(conn, ws_id, exam_mask):
     return out
 
 
-def browse(conn, ws_id, exam_mask, topic_keys, topic_key=None, qtype=None, status=None, q=None, limit=30, offset=0):
-    """Library questions a workspace may see (its exams and syllabus topics), with their state in the workspace."""
+def browse(conn, batch_ids, exam_mask, topic_keys, topic_key=None, qtype=None, status=None, q=None, limit=30, offset=0):
+    """Library questions a bank may see (its exams and syllabus topics), with their state for these batches."""
     if not exam_mask or not topic_keys or not attached(conn):
         return {"questions": [], "total": 0}
     keys = [topic_key] if topic_key else sorted(topic_keys)
+    expr, sargs = _status("q", batch_ids)
     where = ["(q.exam_mask & ?) != 0", "q.topic_key IN (%s)" % ",".join("?" * len(keys))]
-    args = [ws_id, exam_mask] + keys
+    args = [exam_mask] + keys
     if qtype == "comprehension":
         where.append("q.passage_id IS NOT NULL")
     elif qtype:
         where.append("q.qtype = ? AND q.passage_id IS NULL")
         args.append(qtype)
     if status:
-        where.append("COALESCE(u.status, 'fresh') = ?")
-        args.append(status)
+        where.append(f"{expr} = ?")
+        args += sargs + [status]
     if q:
         where.append("q.text LIKE ?")
         args.append("%" + q.strip()[:100] + "%")
-    base = ("FROM lib.questions q LEFT JOIN library_usage u ON u.lib_qid = q.id AND u.workspace_id = ? "
-            "LEFT JOIN lib.passages p ON p.id = q.passage_id WHERE " + " AND ".join(where))
+    base = "FROM lib.questions q LEFT JOIN lib.passages p ON p.id = q.passage_id WHERE " + " AND ".join(where)
     total = conn.execute("SELECT COUNT(*) " + base, args).fetchone()[0]
-    rows = conn.execute("SELECT q.*, COALESCE(u.status, 'fresh') AS status, COALESCE(u.times_used, 0) AS times_used, "
+    marks = ",".join("?" * len(batch_ids)) if batch_ids else ""
+    used = (f"(SELECT COALESCE(SUM(u.times_used), 0) FROM main.library_usage u WHERE u.lib_qid = q.id "
+            f"AND u.batch_id IN ({marks}))") if batch_ids else "0"
+    rows = conn.execute(f"SELECT q.*, {expr} AS status, {used} AS times_used, "
                         "p.text AS passage_text, p.figure AS passage_figure " + base +
                         " ORDER BY q.topic_key, q.passage_id, q.passage_pos, q.id LIMIT ? OFFSET ?",
-                        args + [int(limit), int(offset)]).fetchall()
+                        sargs + list(batch_ids) + args + [int(limit), int(offset)]).fetchall()
     return {"questions": [dict(r) for r in rows], "total": total}
 
 
@@ -404,11 +434,11 @@ def add_question(lconn, entry, defaults=None, figures_from=None):
     sol_fig = _read_figure(entry.get("solution_figure"), figures_from)
     cur = lconn.execute(
         "INSERT INTO questions (subject, topic_key, exam_mask, qtype, difficulty, text, text_key, opt_a, opt_b, opt_c, "
-        "opt_d, answer, solution, extra, figure, source_ref, year, added_at, shift, solution_figure) "
-        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        "opt_d, answer, solution, extra, figure, source_ref, year, added_at, shift, solution_figure, figure_whole) "
+        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         (subject, key, mask(exams), q["qtype"], q["difficulty"], q["text"], q["text_key"], q["opt_a"], q["opt_b"],
          q["opt_c"], q["opt_d"], q["answer"], q["solution"], q["extra"], fig, source_ref, year, time.time(),
-         _shift(entry, defaults or {}), sol_fig))
+         _shift(entry, defaults or {}), sol_fig, 1 if fig and yes(entry.get("figure_whole")) else 0))
     return "added", cur.lastrowid
 
 
@@ -536,7 +566,8 @@ def add_one(lconn, entry):
     with lconn:
         how, qid = add_question(lconn, entry, {})
         if how == "added" and (fig or sol):
-            lconn.execute("UPDATE questions SET figure = ?, solution_figure = ? WHERE id = ?", (fig, sol, qid))
+            lconn.execute("UPDATE questions SET figure = ?, solution_figure = ?, figure_whole = ? WHERE id = ?",
+                          (fig, sol, 1 if fig and yes(entry.get("figure_whole")) else 0, qid))
         lconn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('loaded_at', ?)", (str(time.time()),))
     return how, qid
 
@@ -651,6 +682,7 @@ def to_json(row):
             "exams": exams_of(row["exam_mask"]), "source_ref": row["source_ref"], "year": row["year"],
             "shift": col(row, "shift"),
             "figure_url": f"/api/library/figures/q{row['id']}" if row["figure"] else None,
+            "figure_whole": bool(row["figure"]) and col(row, "figure_whole", 0) in (1, "1"),
             "solution_figure_url": f"/api/library/figures/s{row['id']}" if col(row, "solution_figure") else None,
             "passage_id": row["passage_id"], "passage_pos": row["passage_pos"]}
 

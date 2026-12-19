@@ -46,3 +46,14 @@ class BackupTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+class PyqPictureTests(unittest.TestCase):
+    def test_a_question_printed_as_a_picture_is_recognised(self):
+        import load_pyq
+        wide, narrow = (b"x", 100), (b"y", 40)
+        self.assertTrue(load_pyq.printed_as_picture([wide], 0))  # NTA: the question is the picture
+        self.assertTrue(load_pyq.printed_as_picture([narrow] * 4, 50))  # printed in pieces
+        self.assertFalse(load_pyq.printed_as_picture([wide], 40))  # typed question with a wide diagram
+        self.assertFalse(load_pyq.printed_as_picture([narrow], 0))  # a small diagram
+

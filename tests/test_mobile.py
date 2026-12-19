@@ -178,10 +178,10 @@ class DeviceHttpTests(ServerCase):
         admin.login("alpha", "admin")
         status, res = t.json("GET", f"/api/ws/{self.info['ws']}/paper-counts")
         self.assertEqual(status, 200)
-        self.assertEqual(set(res), {"topics", "library"})
+        self.assertEqual(set(res), {"topics", "library", "taught", "materials", "error_bank"})  # taught: chapters each batch has finished
         self.assertTrue(res["topics"])
         self.assertNotIn("text", json.dumps(res))  # counts only, never question text
-        self.assertEqual(admin.json("GET", f"/api/ws/{self.info['ws']}/paper-counts")[0], 403)
+        self.assertEqual(admin.json("GET", f"/api/ws/{self.info['ws']}/paper-counts")[0], 200)  # the head admin may make papers
 
 
 class AppFileTests(ServerCase):

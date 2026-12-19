@@ -8,7 +8,11 @@ Input to parse() is a list of lines: {"text": str, "images": [bytes], "page": in
 read_docx() produce such lines.
 """
 import io
+import os
 import re
+import shutil
+import subprocess
+import tempfile
 import zipfile
 import xml.etree.ElementTree as ET
 
@@ -20,7 +24,7 @@ MAX_QUESTIONS = 2000
 
 STARTS = {  # question number styles; the one with the longest consistent run is used for the whole document
     "q": re.compile(r"^\s*Q(?:uestion)?\s*\.?\s*(?:No\.?\s*)?(\d{1,3})\s*[.):\-]?\s+(?=\S)", re.I),
-    "dot": re.compile(r"^\s*(\d{1,3})\s*\.\s*(?=\S)(?!\d)"),
+    "dot": re.compile(r"^\s*(\d{1,3})\s*\.\s*(?:(?=\S)(?!\d)|$)"),  # "21." alone on its line counts too (a figure follows)
     "paren": re.compile(r"^\s*(\d{1,3})\s*\)\s*(?=\S)"),
     "bracket": re.compile(r"^\s*\((\d{1,3})\)\s*(?=\S)"),
 }
@@ -34,6 +38,19 @@ INSTRUCTION = re.compile(r"^\s*(?:section|part|exercise|level|single\s+(?:correc
                          r"one\s+or\s+more|more\s+than\s+one|integer|numerical|matrix|match(?:ing)?\s+(?:the\s+)?(?:column|list)|"
                          r"assertion|directions?)\b", re.I)
 PASSAGE_HEAD = re.compile(r"^\s*(?:paragraph|passage|comprehension)\b(.*)$", re.I)
+LEVEL_HEAD = re.compile(r"^\W*(?:level|exercise)\s*[-\u2013:#]?\s*(IV|I{1,3}|[1-4])\b", re.I)
+_ROMAN = {"i": 1, "ii": 2, "iii": 3, "iv": 4}
+
+
+def _level_of(lines):
+    """The level of the last "Level 2" / "Exercise III" heading among these lines, or 0."""
+    found = 0
+    for ln in lines:
+        m = LEVEL_HEAD.match(ln["text"].strip())
+        if m:
+            v = m.group(1).lower()
+            found = _ROMAN.get(v) or int(v)
+    return found
 RANGE = re.compile(r"(\d{1,3})\s*(?:to|-|–|and|&)\s*(\d{1,3})")
 PAIR = re.compile(r"(?<![\w.])(\d{1,3})\s*(?:[.):\-–]\s*|\s+(?=[(A-Da-d]))\(?\s*"
                   r"([A-Da-d](?:\s*[,&]\s*[A-Da-d])*|-?\d+(?:\.\d+)?(?:\s*,\s*\d+)*)\s*\)?(?![\w])")
@@ -153,17 +170,19 @@ def _choose_style(lines):
     """The numbering style with the longest sequence of consecutive question numbers."""
     best, best_run = None, 0
     for style in STYLE_ORDER:
-        run, last = 0, None
+        # The longest unbroken run 1, 2, 3 ... (numbering may restart in each exercise). Option labels such as
+        # (1) (2) (3) (4) restart every few lines, so they never beat the real question numbers 1. 2. 3. ... 45.
+        run, longest, last = 0, 0, None
         for ln in lines:
             m = STARTS[style].match(ln["text"])
             if not m:
                 continue
             n = int(m.group(1))
-            if last is None or n == last + 1 or n == 1:
-                run += 1
-                last = n
-        if run > best_run:
-            best, best_run = style, run
+            run = run + 1 if last is not None and n == last + 1 else 1  # a break starts a new run (any number)
+            last = n
+            longest = max(longest, run)
+        if longest > best_run:
+            best, best_run = style, longest
     return best if best_run >= 1 else None
 
 
@@ -242,6 +261,14 @@ def _matrix(body):
     return stem, left_items, right_items
 
 
+_STATEMENT = re.compile(r"\s+(?=\(\s*(?:[A-Ea-e]|i{1,3}|iv|v|I{1,3}|IV|V)\s*\)\s)")
+
+
+def _statement_lines(stem):
+    """A stem that lists statements (A) (B) ... or (i) (ii) ... before the real options keeps each on its own line."""
+    return _STATEMENT.sub("\n", stem) if len(_STATEMENT.findall(stem)) >= 2 else stem
+
+
 def _question(block, joiner, hint):
     """Turn one numbered block into a question dict."""
     body_lines, ans_raw, sol_lines, mode = [], "", [], "body"
@@ -278,7 +305,7 @@ def _question(block, joiner, hint):
     if mx and not (opts and answer_letters(ans_raw) and "-" not in ans_raw):
         q["text"], q["left"], q["right"], q["qtype"] = mx[0] or body, mx[1], mx[2], "matrix"
     elif opts:
-        q["text"], q["options"] = opts[0], opts[1]
+        q["text"], q["options"] = _statement_lines(opts[0]), opts[1]
         q["numeric_labels"] = opts[2][0] == "1"
         q["qtype"] = "mcq_multi" if hint == "multi" else "mcq_single"
     else:
@@ -364,11 +391,13 @@ def parse(lines, joiner=" "):
     segs = _segments(lines)
     q_lines = [ln for s in segs if s["kind"] == "q" for ln in s["lines"]]
     style = _choose_style(q_lines)
-    blocks, _ = _blocks(q_lines, style) if style else ([], [])
+    blocks, head = _blocks(q_lines, style) if style else ([], [])
     questions, hint, passage, n_passages = [], "", None, 0
+    level = _level_of(head)  # a combined file: each question takes the level heading above it
     for b in blocks[:MAX_QUESTIONS]:
         own, tail = _split_tail(b["lines"])
         q = _question(dict(b, lines=own), joiner, hint)
+        q["level"] = level
         if passage and (passage["range"] is None and passage["left"] > 0 or
                         passage["range"] and passage["range"][0] <= q["number"] <= passage["range"][1]):
             q["passage_key"], q["passage"] = passage["key"], passage["text"]
@@ -379,6 +408,7 @@ def parse(lines, joiner=" "):
             passage = None
         questions.append(q)
         # instructions and a passage after this question apply to the ones that follow
+        level = _level_of(tail) or level
         tail_text = " ".join(ln["text"] for ln in tail if INSTRUCTION.match(ln["text"].strip()))
         if tail_text:  # a new section: its instructions decide single or multiple correct
             hint = "multi" if re.search(r"one\s+or\s+more|more\s+than\s+one|multiple\s+correct", tail_text, re.I) else ""
@@ -440,6 +470,34 @@ def _finish(q):
 # PDF text layer
 # ----------------------------------------------------------------------------------------------
 
+_PAGE_NO = re.compile(r"^\s*(?:page|pg\.?|p\.)?\s*[-\u2013]?\s*\d{1,4}\s*[-\u2013]?\s*(?:(?:of|/)\s*\d{1,4})?\s*$", re.I)
+
+
+def drop_page_furniture(lines, edge=2):
+    """Remove running headers and footers (the same line at the top or bottom of several pages, page numbers aside)
+    and bare page numbers, so a question whose options run onto the next page is joined without them."""
+    by_page = {}
+    for ln in lines:
+        by_page.setdefault(ln["page"], []).append(ln)
+    key = lambda t: re.sub(r"\d+", "#", re.sub(r"\s+", " ", t.strip().lower()))
+    seen = {}
+    for page, items in by_page.items():
+        filled = [ln for ln in items if ln["text"].strip()]
+        for ln in filled[:edge] + filled[-edge:]:
+            seen.setdefault(key(ln["text"]), set()).add(page)
+    repeated = {k for k, pages in seen.items() if k and len(pages) >= 2 and len(pages) >= 0.5 * len(by_page)}
+    out = []
+    for page, items in by_page.items():
+        filled = [ln for ln in items if ln["text"].strip()]
+        edges = {id(ln) for ln in filled[:edge] + filled[-edge:]}
+        for ln in items:
+            body = re.match(r"^\s*(?:Q\.?\s*)?\(?\d{1,3}\s*[.)]\s*\S|^\s*\(?[A-Da-d]\s*\)", ln["text"])  # a question or option
+            if id(ln) in edges and (_PAGE_NO.match(ln["text"]) or (key(ln["text"]) in repeated and not body)):
+                continue
+            out.append(ln)
+    return out
+
+
 def read_pdf_text(data):
     """{"pages", "typed", "lines"} from a PDF's text layer. typed is False for scans (little or garbled text)."""
     from pypdf import PdfReader  # imports.add_pdf has already checked that pypdf is there
@@ -457,6 +515,9 @@ def read_pdf_text(data):
         for t in text.splitlines():
             lines.append({"text": t, "images": [], "page": page_no})
     pages = len(reader.pages)
+    lines = drop_page_furniture(lines)
+    for ln in lines:
+        ln["text"] = fix_symbols(ln["text"])
     return {"pages": pages, "typed": pages > 0 and good >= max(1, 0.7 * pages), "lines": lines}
 
 
@@ -469,6 +530,63 @@ M = "{http://schemas.openxmlformats.org/officeDocument/2006/math}"
 R = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
 A = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
 V = "{urn:schemas-microsoft-com:vml}"
+WP = "{http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing}"
+O = "{urn:schemas-microsoft-com:office:office}"
+TEXT_WIDTH_EMU = 5943600  # a Word page's usual text width (6.5 inches): a picture's width is a share of it
+IMG_MARK = re.compile(r"\[\[img:(\d+):(\d+)\]\]")
+
+
+# Word documents typed with the old Symbol font keep Greek letters and maths signs in the private-use area
+# (U+F020 to U+F0FF). This turns them into the real characters (Ω instead of \uf057).
+_SYMBOL_LETTERS = dict(zip("ABGDEZHQIKLMNXOPRSTUFCYWJabgdezhqiklmnxoprstufcywjv",
+                           "ΑΒΓΔΕΖΗΘΙΚΛΜΝΞΟΠΡΣΤΥΦΧΨΩϑαβγδεζηθικλμνξοπρστυφχψωϕϖ"))
+SYMBOL_MAP = {0xF000 + ord(k): v for k, v in _SYMBOL_LETTERS.items()}
+SYMBOL_MAP.update({0xF000 + code: ch for code, ch in {
+    0x20: " ", 0x22: "∀", 0x24: "∃", 0x27: "∋", 0x2A: "∗", 0x2D: "−", 0x40: "≅", 0x5E: "⊥", 0x60: "‾", 0x7E: "∼",
+    0xA2: "′", 0xA3: "≤", 0xA5: "∞", 0xA6: "ƒ", 0xAB: "↔", 0xAC: "←", 0xAD: "↑", 0xAE: "→", 0xAF: "↓", 0xB0: "°",
+    0xB1: "±", 0xB2: "″", 0xB3: "≥", 0xB4: "×", 0xB5: "∝", 0xB6: "∂", 0xB7: "•", 0xB8: "÷", 0xB9: "≠", 0xBA: "≡",
+    0xBB: "≈", 0xBC: "…", 0xC4: "⊗", 0xC5: "⊕", 0xC6: "∅", 0xC7: "∩", 0xC8: "∪", 0xC9: "⊃", 0xCA: "⊇", 0xCC: "⊂",
+    0xCD: "⊆", 0xCE: "∈", 0xCF: "∉", 0xD0: "∠", 0xD1: "∇", 0xD5: "∏", 0xD6: "√", 0xD7: "·", 0xD8: "¬", 0xD9: "∧",
+    0xDA: "∨", 0xDB: "⇔", 0xDC: "⇐", 0xDD: "⇑", 0xDE: "⇒", 0xDF: "⇓", 0xE5: "∑", 0xF2: "∫"}.items()})
+
+
+def fix_symbols(text):
+    return text.translate(SYMBOL_MAP) if text else text
+
+
+def _is_vector(blob):
+    """EMF or WMF: how Word keeps ChemDraw structures, MathType equations and drawings made in Office."""
+    return (blob[:4] == b"\x01\x00\x00\x00" and blob[40:44] == b" EMF") or blob[:4] in (b"\xd7\xcd\xc6\x9a", b"\x01\x00\x09\x00",
+                                                                                      b"\x02\x00\x09\x00")
+
+
+def vector_to_png(blobs):
+    """Convert EMF/WMF pictures to PNG with LibreOffice (one run for all of them). Returns {index: png bytes}; a
+    picture that cannot be converted (no LibreOffice on the server, or a damaged file) is left out."""
+    soffice = shutil.which("soffice") or shutil.which("libreoffice")
+    if not blobs or not soffice:
+        return {}
+    out = {}
+    with tempfile.TemporaryDirectory() as tmp:
+        names = []
+        for i, blob in blobs.items():
+            ext = "emf" if blob[40:44] == b" EMF" else "wmf"
+            name = os.path.join(tmp, f"p{i}.{ext}")
+            with open(name, "wb") as fh:
+                fh.write(blob)
+            names.append(name)
+        try:
+            subprocess.run([soffice, "--headless", "--norestore", f"-env:UserInstallation=file://{tmp}/profile",
+                            "--convert-to", "png", "--outdir", tmp] + names,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=180, check=False)
+        except (OSError, subprocess.TimeoutExpired):
+            return {}
+        for i in blobs:
+            path = os.path.join(tmp, f"p{i}.png")
+            if os.path.isfile(path):
+                with open(path, "rb") as fh:
+                    out[i] = fh.read()
+    return out
 NARY = {"∑": r"\sum", "∏": r"\prod", "∫": r"\int", "∬": r"\iint", "∮": r"\oint"}
 ACCENTS = {"⃗": r"\vec", "̂": r"\hat", "̃": r"\tilde", "̇": r"\dot", "¯": r"\bar"}
 
@@ -631,6 +749,9 @@ def read_docx(data):
     except KeyError:
         numbering = _Numbering(None)
     skipped = {"images": 0}
+    pictures = []  # every picture in reading order; the text holds [[img:<index>:<width %>]] where it stood
+    kinds = []  # "equation" (MathType or Word 2003 equation objects, kept as pictures) or "picture" (a real figure)
+    vectors = {}  # index -> EMF/WMF bytes, converted together at the end
 
     def image(rid):
         target = rels.get(rid, "")
@@ -642,10 +763,34 @@ def read_docx(data):
             blob = z.read(path)
         except KeyError:
             return None
+        if _is_vector(blob):
+            return ("vector", blob)
         if not (blob[:3] == b"\xff\xd8\xff" or blob[:4] == b"\x89PNG" or blob[:4] == b"GIF8" or blob[8:12] == b"WEBP"):
-            skipped["images"] += 1  # EMF/WMF drawings cannot be shown in a browser
+            skipped["images"] += 1
             return None
         return blob
+
+    def place(img, width_pct, kind="picture"):
+        """Keep a picture where it stands in the text, as a marker the import turns into a figure."""
+        idx = len(pictures)
+        kinds.append(kind)
+        if isinstance(img, tuple):
+            vectors[idx] = img[1]
+            img = None
+        pictures.append(img)
+        return f" [[img:{idx}:{max(15, min(100, int(round(width_pct))))}]] "
+
+    def emu_width(el):
+        ext = next(el.iter(WP + "extent"), None)
+        try:
+            return int(ext.get("cx")) * 100 / TEXT_WIDTH_EMU if ext is not None else 50
+        except (TypeError, ValueError):
+            return 50
+
+    def vml_width(el):
+        shape = next((x for x in el.iter() if x.tag in (V + "shape", V + "rect")), None)
+        m = re.search(r"width:\s*([\d.]+)pt", shape.get("style", "")) if shape is not None else None
+        return float(m.group(1)) * 100 / 468 if m else 50
 
     lines = []
 
@@ -683,11 +828,14 @@ def read_docx(data):
                 for blip in el.iter(A + "blip"):
                     img = image(blip.get(R + "embed"))
                     if img:
-                        images.append(img)
-                for vimg in el.iter(V + "imagedata"):
+                        parts.append(place(img, emu_width(el)))
+                ole = next(el.iter(O + "OLEObject"), None)
+                prog = (ole.get("ProgID") or "") if ole is not None else ""
+                kind = "equation" if re.match(r"(Equation|MathType|DSMT)", prog, re.I) else "picture"
+                for vimg in el.iter(V + "imagedata"):  # older pictures, and ChemDraw / equation objects (EMF/WMF)
                     img = image(vimg.get(R + "id"))
                     if img:
-                        images.append(img)
+                        parts.append(place(img, vml_width(el), kind))
                 return
             for c in el:
                 visit(c)
@@ -700,4 +848,37 @@ def read_docx(data):
     if body is None:
         raise DocxError("This Word file has no text.")
     walk(body)
-    return {"lines": lines, "skipped_images": skipped["images"]}
+    for ln in lines:
+        ln["text"] = fix_symbols(ln["text"])
+    converted = vector_to_png(vectors)
+    for i in vectors:
+        pictures[i] = converted.get(i)
+    missing = {i for i, p in enumerate(pictures) if p is None}
+    if missing:  # a drawing that could not be converted: drop its marker and count it
+        skipped["images"] += len(missing)
+        for ln in lines:
+            ln["text"] = IMG_MARK.sub(lambda m: "" if int(m.group(1)) in missing else m.group(0), ln["text"])
+    return {"lines": lines, "skipped_images": skipped["images"], "pictures": pictures, "kinds": kinds,
+            "converted_drawings": len(converted)}
+
+
+def docx_to_pdf(data):
+    """The Word file as a PDF (LibreOffice), so Gemini can read its pages, equations included. None if it fails."""
+    soffice = shutil.which("soffice") or shutil.which("libreoffice")
+    if not soffice:
+        return None
+    with tempfile.TemporaryDirectory() as tmp:
+        src = os.path.join(tmp, "upload.docx")
+        with open(src, "wb") as fh:
+            fh.write(data)
+        try:
+            subprocess.run([soffice, "--headless", "--norestore", f"-env:UserInstallation=file://{tmp}/profile",
+                            "--convert-to", "pdf", "--outdir", tmp, src],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=240, check=False)
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        out = os.path.join(tmp, "upload.pdf")
+        if not os.path.isfile(out):
+            return None
+        with open(out, "rb") as fh:
+            return fh.read()

@@ -14,6 +14,8 @@ JSON: a list (or {"questions": [...]}) of entries. A single question uses the sa
 "text", "options": [4]). A paragraph is {"text": ..., "topic": ..., "questions": [...], "figure": ...}.
 Entries may carry subject, exams, year, shift and source_ref; the command-line values are the defaults. An entry
 may also name a solution_figure (a picture that is part of its printed solution), from the --figures folder.
+figure_whole (yes or 1) says the figure is the whole question as printed (an NTA picture with the text and the
+diagram): papers then show the picture alone across the full width, not the typed text as well.
 
 A question already in the library (same subject and text) is not added twice; its exam list is widened instead.
 Institutes read the file read-only and never get a copy. Back the file up with the rest of data/.

@@ -35,7 +35,10 @@ header.paper-head h1 { font-size: 17pt; margin: 0 0 4px; }
   @page { size: A4; margin: 14mm; }
 }
 
-.fig { display: block; max-width: 62%; max-height: 62mm; margin: 6px 0 4px; }
+/* a figure is a share of the column width (--w percent), so it keeps its proportions in one or two columns */
+.fig { display: block; width: calc(var(--w, 60) * 1%); max-width: 100%; height: auto; margin: 6px 0 4px; }
+.ar { margin: 4px 0; }
+.marks-note { text-align: right; font-size: 10pt; }
 
 /* matrix match and paragraphs */
 table.matrix { border-collapse: collapse; margin: 5px 0 3px; }
@@ -59,6 +62,8 @@ table.matrix th { font-weight: 700; }
 .qs.layout-two .subject-head { column-span: all; }
 .qs.layout-two .sec:first-child, .qs.layout-two .subject-head + .sec { margin-top: 0; }
 .qs.layout-two .fig { max-width: 100%; }
+.fig.inline-fig { margin: 6px auto; }
+.fig.whole-q { width: 100%; max-width: 100%; margin: 2px 0 6px; }  /* the question as printed, across the column */
 .qs.layout-two table.matrix { width: 100%; table-layout: fixed; }
 .qs.layout-two table.matrix td { overflow-wrap: anywhere; }
 .qs.layout-two .q .no { min-width: 22px; }
@@ -84,3 +89,51 @@ table.matrix th { font-weight: 700; }
 .own-page .fp-inst { font-size: 22pt; }
 .own-page .fp-exam { font-size: 22pt; margin: 14px 0; }
 .own-page .fp-instr ol { font-size: 11.5pt; gap: 5px; }
+
+/* ---------- Dec 2026: a saved first page (a photo with boxes filled from the exam) ---------- */
+.fp-photo { position: relative; container-type: inline-size; width: calc(100% + 32mm); margin: -16mm -16mm 16mm; aspect-ratio: 210 / 297; overflow: hidden; break-after: page; font-family: 'Atkinson Hyperlegible', Arial, sans-serif; }
+.fp-photo > img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: fill; }
+.fp-box { position: absolute; background: #fff; color: #000; line-height: 1.25; }
+.fp-box .fp-in { width: 100%; height: 100%; overflow: hidden; padding: 0 .3cqw; display: flex; align-items: center; }
+.fp-box .fp-in > span { display: block; width: 100%; }
+.fp-box.list .fp-in { align-items: flex-start; }
+.fp-box.list ol { margin: 0; padding-left: 1.4em; width: 100%; }
+.fp-box.list li { margin: 0 0 .25em; }
+@media print {
+  .fp-photo { page: photo-first; width: 210mm; height: 297mm; margin: 0; aspect-ratio: auto; }
+  @page photo-first { size: A4; margin: 0; }
+}
+
+/* ---------- Dec 17: nothing leaves the column, each subject on a new page ---------- */
+.q .body, .passage, .pgroup, .sec, .keep { min-width: 0; max-width: 100%; }
+.q .text, .passage-text, .opts li, table.matrix td { overflow-wrap: anywhere; }
+.opts { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.opts.long { grid-template-columns: minmax(0, 1fr); }
+.opts li { min-width: 0; }
+.opts li > .math { min-width: 0; }
+.qs img, .qs .fig { max-width: 100%; height: auto; max-height: 230mm; object-fit: contain; }
+.qs .katex-display { overflow: hidden; }
+.qs .katex { white-space: normal; }
+.qs.layout-two > .sec { max-width: 100%; }
+.subject-block.new-page + .subject-block.new-page { break-before: page; }
+.subject-block .subject-head { margin-top: 0; }
+.subject-block + .subject-block .subject-head { margin-top: 14px; }
+@media screen { .subject-block.new-page + .subject-block.new-page { border-top: 2px dashed #9aa3b0; margin-top: 18px; padding-top: 12px; } }
+.opts li > span:first-child { flex: none; white-space: nowrap; overflow-wrap: normal; }
+.opts li > .math { flex: 1; }
+
+/* Dec 17: first pages designed from blank: free text, the logo, lines and bordered boxes */
+.fp-box.text .fp-in > span { white-space: pre-line; }
+.fp-box.text .fp-in { align-items: flex-start; }
+.fp-box.line { background: transparent; }
+.fp-box.line .fp-in { align-items: center; padding: 0; }
+.fp-box.line .fp-in > span { display: none; }
+.fp-box.line .fp-in::before { content: ''; display: block; width: 100%; border-top: .25cqw solid #000; }
+.fp-box.logo .fp-in { justify-content: center; padding: 0; }
+.fp-box.logo img { max-width: 100%; max-height: 100%; object-fit: contain; }
+.fp-box.border { box-shadow: inset 0 0 0 .2cqw #000; }
+.fp-box.border .fp-in { padding: 0 .9cqw; }
+
+/* Tables written in a question's text ("| a | b |" lines) */
+.math table.qtable { border-collapse: collapse; margin: .4rem 0; white-space: normal; }
+.math table.qtable th, .math table.qtable td { border: 1px solid currentColor; padding: .2rem .5rem; text-align: left; vertical-align: top; }

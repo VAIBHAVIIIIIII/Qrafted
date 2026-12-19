@@ -142,6 +142,15 @@ class LoaderTests(LibraryWorld):
         self.assertTrue(library.figure_file(names[0]))
         self.assertIsNone(library.figure_file("../" + names[0]))
 
+    def test_a_question_printed_as_a_picture_is_marked(self):
+        folder = tempfile.mkdtemp()
+        with open(os.path.join(folder, "f.png"), "wb") as fh:
+            fh.write(png_bytes((10, 200, 10)))
+        self.load([num(1, figure="f.png", figure_whole="yes"), num(2, figure="f.png"), num(3, figure_whole="1")],
+                  figures_from=folder)
+        rows = [library.to_json(r) for r in self.conn.execute("SELECT * FROM lib.questions ORDER BY id")]
+        self.assertEqual([r["figure_whole"] for r in rows], [True, False, False])  # no picture: nothing to show alone
+
     def test_the_institute_cannot_write_the_library(self):
         self.load([num(1)])
         with self.assertRaises(sqlite3.OperationalError):
@@ -165,7 +174,7 @@ class GeneratorTests(LibraryWorld):
         self.assertTrue(item["text"].startswith("Sample library question"))
         self.assertEqual(detail["library_items"], 4)
         engine.finalize_paper(self.conn, paper)
-        used = self.conn.execute("SELECT COUNT(*) FROM library_usage WHERE workspace_id = ? AND status = 'used' AND times_used = 1",
+        used = self.conn.execute("SELECT COUNT(*) FROM library_usage WHERE batch_id = (SELECT batch_id FROM workspaces WHERE id = ?) AND status = 'used' AND times_used = 1",
                                  (self.ws,)).fetchone()[0]
         self.assertEqual(used, 4)
         self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM questions").fetchone()[0], 0)
@@ -199,7 +208,7 @@ class GeneratorTests(LibraryWorld):
         engine.finalize_paper(self.conn, second)
         # the round ran out: everything else is fresh again, in the bank and in the library
         in_second = set(parts)
-        own_used = {r["id"] for r in self.conn.execute("SELECT id FROM questions WHERE status = 'used'")}
+        own_used = {r["id"] for r in self.conn.execute("SELECT id FROM (SELECT q.id, q.topic_id, q.qtype, q.passage_id, COALESCE(u.status, 'fresh') AS status FROM questions q LEFT JOIN question_usage u ON u.question_id = q.id) AS qs WHERE status = 'used'")}
         lib_used = {-r["lib_qid"] for r in self.conn.execute("SELECT lib_qid FROM library_usage WHERE status = 'used'")}
         self.assertEqual(own_used | lib_used, in_second)
 
@@ -217,7 +226,7 @@ class GeneratorTests(LibraryWorld):
         seen.add(item["question_id"] or -item["lib_qid"])
         self.assertEqual(len(seen), 5)  # every question once, never a rejected one again
         aside = self.conn.execute("SELECT COUNT(*) FROM library_usage WHERE status = 'set_aside'").fetchone()[0]
-        aside += self.conn.execute("SELECT COUNT(*) FROM questions WHERE status = 'set_aside'").fetchone()[0]
+        aside += self.conn.execute("SELECT COUNT(*) FROM (SELECT q.id, q.topic_id, q.qtype, q.passage_id, COALESCE(u.status, 'fresh') AS status FROM questions q LEFT JOIN question_usage u ON u.question_id = q.id) AS qs WHERE status = 'set_aside'").fetchone()[0]
         self.assertEqual(aside, 4)
         kinds = {r[0] for r in self.conn.execute("SELECT old_kind FROM paper_replacements")}
         self.assertIn("library", kinds)
@@ -302,7 +311,9 @@ class LibraryHttpTests(ServerCase):
         self.assertEqual({i["source_kind"] for i in paper["sections"][0]["items"]}, {"library"})
         item = paper["sections"][0]["items"][0]["item_id"]
         self.assertEqual(a.json("POST", f"/api/papers/{pid}/replace", {"item_id": item})[0], 200)
-        self.assertEqual(a.json("POST", f"/api/papers/{pid}/finalize", {})[0], 200)
+        admin = self.client()
+        admin.login("alpha", "admin")  # the reviewer finalizes, not the paper's maker
+        self.assertEqual(admin.json("POST", f"/api/papers/{pid}/finalize", {})[0], 200)
         status, lib = a.json("GET", f"/api/ws/{ws}/library?status=used")
         self.assertEqual(lib["total"], 3)
 

@@ -77,7 +77,8 @@ class PresetTests(unittest.TestCase):
         neet = patterns._spec_of(patterns.BUILTIN_BY_KEY["neet"])
         cet = patterns._spec_of(patterns.BUILTIN_BY_KEY["mht_cet"])
         self.assertEqual(patterns.resolve(neet, "physics")[0]["count"], 45)
-        self.assertEqual(patterns.resolve(neet, "biology")[0]["count"], 90)
+        self.assertEqual(patterns.resolve(neet, "botany")[0]["count"], 45)  # NEET: Botany 45 and Zoology 45
+        self.assertEqual(patterns.resolve(neet, "zoology")[0]["count"], 45)
         self.assertEqual(marks(patterns.resolve(cet, "mathematics")), 100)
         self.assertEqual(marks(patterns.resolve(cet, "physics")), 50)
         self.assertEqual(patterns.resolve(cet, "biology")[0]["count"], 100)
@@ -114,7 +115,7 @@ class SyncTests(unittest.TestCase):
         self.assertTrue(rows["JEE Advanced with paragraphs and matching"][1]["retired"])  # an exam still uses it
         self.assertIn("NEET", rows)
         self.assertIn("MHT CET", rows)
-        self.assertEqual(len(rows), 6)  # no example pattern: only a brand-new institute gets one
+        self.assertEqual(len(rows), 8)  # six built-in patterns (two boards), no example: only a brand-new institute gets one
 
     def test_an_unused_old_pattern_goes(self):
         conn = self.old_db()
@@ -232,6 +233,16 @@ class GenerateTests(unittest.TestCase):
         e = exam_schedule.exam_json(conn, exam_schedule.exam_row(conn, eid))
         self.assertEqual((e["preset"], e["marks_per_section"]), ("2025 Paper 2", 60))
 
+    def test_the_maker_can_switch_sections_of_an_exam_paper(self):
+        conn, ws, topic, batch, tpl = physics_world("jee_adv")
+        day = (control.today_ist() + timedelta(days=9)).isoformat()
+        eid = exam_schedule.create_exam(conn, "Mock", day, batch, tpl, [ws], layout={"preset": 1})
+        sec = conn.execute("SELECT id FROM exam_sections WHERE exam_id = ?", (eid,)).fetchone()["id"]
+        pid = engine.generate_paper(conn, ws, 0, [topic], {}, "Mock", seed=1, exam_section_id=sec, layout={"on": [0, 2]})
+        d = engine.paper_detail(conn, pid)
+        self.assertEqual(len(d["sections"]), 2)  # the middle section is off
+        self.assertEqual(sum(len(s["items"]) for s in d["sections"]), 16)  # its questions are shared by the others
+
 
 class PackageHttpTests(ServerCase):
     def institute(self, slug, access):
@@ -273,6 +284,60 @@ class PackageHttpTests(ServerCase):
         status, err = full.json("PUT", f"/api/admin/templates/{builtin['id']}", {"name": "X", "spec": spec})
         self.assertEqual(status, 400, err)
         self.assertEqual(full.json("DELETE", f"/api/admin/templates/{builtin['id']}")[0], 400)
+
+    def test_own_formats_keep_exams_time_and_subject_rules(self):
+        full, _ = self.institute("everything", "full")
+        spec = {"difficulty_mix": {"1": 0.2, "2": 0.5, "3": 0.3}, "exams": ["JEE_MAIN", "NOPE"], "duration_min": 150,
+                "sections": [{"name": "A", "qtype": "mcq_single", "count": 20, "marks": 4, "negative": 1},
+                             {"name": "Long", "qtype": "subjective", "count": 6, "marks": 5, "attempt": 4},
+                             {"name": "Para", "qtype": "comprehension", "count": 2, "marks": 3, "per_unit": 3}],
+                "subjects": {"Physics": {"sections": [{"count": 10, "marks": "x"}, {}, {"per_unit": 2}]}}}
+        status, made = full.json("POST", "/api/admin/templates", {"name": "Mine", "spec": spec})
+        self.assertEqual(status, 200, made)
+        res = full.json("GET", "/api/templates")[1]
+        mine = next(t for t in res["templates"] if t["id"] == made["id"])
+        kept = mine["spec"]
+        self.assertEqual((kept["exams"], kept["exam"], kept["duration_min"]), (["JEE_MAIN"], "JEE_MAIN", 150))
+        self.assertEqual((kept["sections"][1]["attempt"], kept["sections"][2]["per_unit"]), (4, 3))
+        self.assertEqual(kept["subjects"], {"physics": {"sections": [{"count": 10}, {}, {"per_unit": 2}]}})
+        self.assertEqual(mine["used"], 0)
+        too_many = dict(spec, sections=[dict(spec["sections"][1], attempt=9)])
+        self.assertEqual(full.json("PUT", f"/api/admin/templates/{made['id']}", {"name": "Mine", "spec": too_many})[0], 400)
+        self.assertEqual(full.json("PUT", f"/api/admin/templates/{made['id']}", {"name": "Mine", "spec": dict(spec, duration_min=5)})[0], 400)
+        # Two exams: the format is for both and belongs to neither.
+        both = dict(spec, exams=["JEE_MAIN", "NEET"])
+        self.assertEqual(full.json("PUT", f"/api/admin/templates/{made['id']}", {"name": "Mine", "spec": both})[0], 200)
+        kept = next(t for t in full.json("GET", "/api/templates")[1]["templates"] if t["id"] == made["id"])["spec"]
+        self.assertEqual((kept["exams"], kept.get("exam")), (["JEE_MAIN", "NEET"], None))
+
+        # An exam made with it takes its time; while it is used, deleting it says which exams use it.
+        conn = tenancy.connect("everything")
+        full.json("PUT", f"/api/admin/templates/{made['id']}", {"name": "Mine", "spec": spec})
+        batch = conn.execute("INSERT INTO batches (name) VALUES ('B')").lastrowid
+        teacher = db.create_user(conn, "t9", "Teacher", "pw", "teacher")
+        subj = conn.execute("INSERT INTO subjects (name, master_key) VALUES ('Physics X', 'physics')").lastrowid
+        ws = conn.execute("INSERT INTO workspaces (teacher_id, subject_id, batch_id, exam) VALUES (?,?,?, 'JEE_MAIN')",
+                          (teacher, subj, batch)).lastrowid
+        conn.commit()
+        eid = exam_schedule.create_exam(conn, "Unit test 1", self.days(5), batch, made["id"], [ws])
+        conn.commit()
+        row = conn.execute("SELECT duration, domain FROM exams WHERE id = ?", (eid,)).fetchone()
+        self.assertEqual((row["duration"], row["domain"]), ("2 hours 30 minutes", "JEE_MAIN"))
+        own = exam_schedule.create_exam(conn, "Unit test 2", self.days(6), batch, made["id"], [ws], duration="1 hour")
+        conn.commit()
+        self.assertEqual(conn.execute("SELECT duration FROM exams WHERE id = ?", (own,)).fetchone()["duration"], "1 hour")
+        conn.close()
+        mine = next(t for t in full.json("GET", "/api/templates")[1]["templates"] if t["id"] == made["id"])
+        self.assertEqual(mine["used"], 2)
+        status, err = full.json("DELETE", f"/api/admin/templates/{made['id']}")
+        self.assertEqual(status, 400)
+        self.assertIn("Unit test 1, Unit test 2", json.dumps(err))
+
+    def test_duration_text(self):
+        self.assertEqual(patterns.duration_text({"duration_min": 180}), "3 hours")
+        self.assertEqual(patterns.duration_text({"duration_min": 90}), "1 hour 30 minutes")
+        self.assertEqual(patterns.duration_text({}), "")
+        self.assertTrue(all(b["spec"]["duration_min"] == 180 for b in patterns.BUILTIN))
 
     def test_an_exam_cannot_use_a_pattern_outside_the_package(self):
         jee, _ = self.institute("jeeonly", "jee")

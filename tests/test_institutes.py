@@ -77,7 +77,7 @@ def seed(slug, mark, valid_until, exams=("JEE_MAIN",)):
         engine.generate_paper(conn, ws, tpl, topics, {}, f"Paper {mark} draft")
         # an exam with the workspace's section, and its notes (phase 5): they must never leak either
         tpl_row = conn.execute("SELECT id FROM templates LIMIT 1").fetchone()[0]
-        exam_schedule.create_exam(conn, f"Exam {mark}", (control.today_ist() + timedelta(days=5)).isoformat(), batch, tpl_row, [ws])
+        exam_schedule.create_exam(conn, f"Exam {mark}", (control.today_ist() + timedelta(days=5)).isoformat(), batch, tpl, [ws])
         notify.add_in_app(conn, teacher, f"Note {mark}", f"Body {mark}")
         # a remembered device (phase 7), named with the mark
         dev, _secret = devices.create(conn, teacher, "")
@@ -248,7 +248,7 @@ class InstituteHttpTests(ServerCase):
                 self.assertEqual(status, 200)
                 continue
             self.assertEqual(status, 401, code)
-            self.assertIn("institute code", res["error"])
+            self.assertIn("username or password", res["error"])
 
     def test_tampered_session_cookie_is_refused(self):
         seed("alpha", "AAA", self.days(200))
@@ -432,7 +432,7 @@ class OwnerTests(ServerCase):
         self.assertEqual(res2["institute"]["licence"]["state"], "active")
         self.assertEqual(res2["valid_until"], (self.today - timedelta(days=1) + timedelta(days=365)).isoformat())
         status, res3 = o.json("PUT", "/api/owner/institutes/sunrise/licence", {"exams": ["JEE_MAIN", "JEE_ADV", "MHT_CET", "NEET"], "retention_days": 120})
-        self.assertEqual(res3["institute"]["licence"]["exams"], list(sorted(control.EXAMS)))
+        self.assertEqual(res3["institute"]["licence"]["exams"], ["JEE_ADV", "JEE_MAIN", "MHT_CET", "NEET"])
         history = o.json("GET", "/api/owner/institutes/sunrise/history")[1]["history"]
         self.assertEqual([h["action"] for h in history], ["update", "extend", "create"])
         listing = o.json("GET", "/api/owner/institutes")[1]["institutes"]

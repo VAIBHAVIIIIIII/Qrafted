@@ -11,6 +11,11 @@ Licence rules (all dates are Asia/Kolkata calendar days; `valid_until` is the la
                 The data is kept until `delete_after` = end of read-only + `retention_days` (default 90).
 
 A renewal banner shows from 30 days before `valid_until` until the licence is locked.
+
+Monthly test cap: `paper_cap` is how many finished tests each exam may have in a calendar month (IST). A test counts
+once, when its first paper is finalized: the papers of one scheduled test (one per subject) count as one, a paper made
+without a test counts alone. NULL means no limit. New institutes start at DEFAULT_PAPER_CAP; the owner sets it per
+institute.
 """
 import json
 import os
@@ -22,8 +27,9 @@ from datetime import date, datetime, timedelta, timezone
 import db
 import tenancy
 
-EXAMS = ("JEE_MAIN", "JEE_ADV", "MHT_CET", "NEET")
-EXAM_NAMES = {"JEE_MAIN": "JEE Main", "JEE_ADV": "JEE Advanced", "MHT_CET": "MHT CET", "NEET": "NEET"}
+EXAMS = ("JEE_MAIN", "JEE_ADV", "MHT_CET", "NEET", "HSC", "CBSE")
+EXAM_NAMES = {"JEE_MAIN": "JEE Main", "JEE_ADV": "JEE Advanced", "MHT_CET": "MHT CET", "NEET": "NEET",
+              "HSC": "HSC Board (Maharashtra)", "CBSE": "CBSE Board"}
 # What an institute buys. Each package fixes its exams; only Full access lets the admin make custom paper patterns.
 ACCESS = {
     "full": {"name": "Full access", "exams": None, "custom_patterns": True,
@@ -40,6 +46,8 @@ RENEWAL_NOTICE_DAYS = 30
 DEFAULT_READ_ONLY_DAYS = 7
 DEFAULT_RETENTION_DAYS = int(os.environ.get("QRAFTED_RETENTION_DAYS") or 90)
 OWNER_SESSION_TTL = 12 * 3600
+DEFAULT_PAPER_CAP = 20  # finished tests per exam per month for a new institute (the pricing plan's allowance)
+CAP_WARN_LEFT = 3  # the banner shows once this many or fewer are left
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS institutes (
@@ -62,7 +70,7 @@ CREATE TABLE IF NOT EXISTS licences (
 );
 CREATE TABLE IF NOT EXISTS entitlements (
     institute_id INTEGER NOT NULL REFERENCES institutes(id) ON DELETE CASCADE,
-    exam TEXT NOT NULL CHECK (exam IN ('JEE_MAIN', 'JEE_ADV', 'MHT_CET', 'NEET')),
+    exam TEXT NOT NULL,
     PRIMARY KEY (institute_id, exam)
 );
 -- Every licence change, with who made it. Payments will add rows here too.
@@ -94,6 +102,16 @@ CREATE TABLE IF NOT EXISTS usage (
     n INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (institute_id, day, metric)
 );
+-- Finished tests per institute, month (IST, YYYY-MM) and exam, for the monthly cap. unit: test:<exam id> for a
+-- scheduled test (its subject papers count once), paper:<paper id> for a paper made without one.
+CREATE TABLE IF NOT EXISTS test_counts (
+    institute_id INTEGER NOT NULL REFERENCES institutes(id) ON DELETE CASCADE,
+    month TEXT NOT NULL,
+    exam TEXT NOT NULL,
+    unit TEXT NOT NULL,
+    at REAL NOT NULL,
+    PRIMARY KEY (institute_id, month, unit)
+);
 """
 
 
@@ -113,9 +131,20 @@ def connect():
 def init(conn):
     conn.executescript(SCHEMA)
     db.hash_session_tokens(conn, "owner_sessions")  # Dec 2026: kept as SHA-256 hashes
+    sql = conn.execute("SELECT sql FROM sqlite_master WHERE name = 'entitlements'").fetchone()[0]
+    if "CHECK (exam IN" in sql:  # board exams joined: the list of exams is checked in code now
+        conn.commit()
+        conn.execute("ALTER TABLE entitlements RENAME TO entitlements_old")
+        create = SCHEMA[SCHEMA.index("CREATE TABLE IF NOT EXISTS entitlements"):]
+        conn.execute(create[:create.index(");") + 2])
+        conn.execute("INSERT INTO entitlements SELECT * FROM entitlements_old")
+        conn.execute("DROP TABLE entitlements_old")
     if "access" not in {r[1] for r in conn.execute("PRAGMA table_info(licences)")}:
         # licences from before packages keep everything they had: Full access
         conn.execute("ALTER TABLE licences ADD COLUMN access TEXT NOT NULL DEFAULT 'full'")
+    if "paper_cap" not in {r[1] for r in conn.execute("PRAGMA table_info(licences)")}:
+        # institutes from before the cap keep making papers without a limit until the owner sets one
+        conn.execute("ALTER TABLE licences ADD COLUMN paper_cap INTEGER")
     conn.commit()
 
 
@@ -197,7 +226,7 @@ def institute(conn, slug, today=None):
         return None
     row = conn.execute(
         "SELECT i.id, i.slug, i.name, i.contact, i.created_at, l.plan, l.access, l.valid_until, l.status, l.grace_full_days, "
-        "l.read_only_days, l.retention_days FROM institutes i JOIN licences l ON l.institute_id = i.id WHERE i.slug = ?",
+        "l.read_only_days, l.retention_days, l.paper_cap FROM institutes i JOIN licences l ON l.institute_id = i.id WHERE i.slug = ?",
         (slug,)).fetchone()
     if not row:
         return None
@@ -205,7 +234,8 @@ def institute(conn, slug, today=None):
     lic["exams"] = exams_of(conn, row["id"])
     return {"id": row["id"], "slug": row["slug"], "name": row["name"], "contact": row["contact"],
             "created_at": row["created_at"], "licence": licence_state(lic, today),
-            "settings": {k: row[k] for k in ("plan", "access", "valid_until", "status", "grace_full_days", "read_only_days", "retention_days")}}
+            "settings": {k: row[k] for k in ("plan", "access", "valid_until", "status", "grace_full_days", "read_only_days", "retention_days", "paper_cap")},
+            "tests_month": tests_month(conn, row["id"], row["paper_cap"], today)}
 
 
 def exams_of(conn, institute_id):
@@ -231,7 +261,8 @@ def _log(conn, institute_id, actor, action, detail):
                  (institute_id, time.time(), actor, action, json.dumps(detail, sort_keys=True)))
 
 
-def add_institute(conn, slug, name, valid_until, exams, plan="yearly", actor="system", contact="", access="full"):
+def add_institute(conn, slug, name, valid_until, exams, plan="yearly", actor="system", contact="", access="full",
+                  paper_cap=DEFAULT_PAPER_CAP):
     """Record a new institute and its licence (the caller creates the database file)."""
     if not tenancy.valid_slug(slug):
         raise ControlError("Institute codes use 2 to 32 lower-case letters, digits or dashes, and some words are reserved.")
@@ -244,10 +275,13 @@ def add_institute(conn, slug, name, valid_until, exams, plan="yearly", actor="sy
     if conn.execute("SELECT 1 FROM institutes WHERE slug = ?", (slug,)).fetchone():
         raise ControlError("That institute code is taken.")
     iid = conn.execute("INSERT INTO institutes (slug, name, contact) VALUES (?, ?, ?)", (slug, name, str(contact or "")[:200])).lastrowid
-    conn.execute("INSERT INTO licences (institute_id, plan, access, valid_until, read_only_days, retention_days) VALUES (?, ?, ?, ?, ?, ?)",
-                 (iid, str(plan or "yearly")[:40], access, valid_until, DEFAULT_READ_ONLY_DAYS, DEFAULT_RETENTION_DAYS))
+    paper_cap = clean_cap(paper_cap)
+    conn.execute("INSERT INTO licences (institute_id, plan, access, valid_until, read_only_days, retention_days, paper_cap) "
+                 "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                 (iid, str(plan or "yearly")[:40], access, valid_until, DEFAULT_READ_ONLY_DAYS, DEFAULT_RETENTION_DAYS, paper_cap))
     conn.executemany("INSERT INTO entitlements (institute_id, exam) VALUES (?, ?)", [(iid, e) for e in exams])
-    _log(conn, iid, actor, "create", {"valid_until": valid_until, "exams": exams, "plan": plan, "access": access})
+    _log(conn, iid, actor, "create", {"valid_until": valid_until, "exams": exams, "plan": plan, "access": access,
+                                      "paper_cap": paper_cap})
     return iid
 
 
@@ -259,7 +293,8 @@ def _iid(conn, slug):
 
 
 def update_licence(conn, slug, changes, actor="system"):
-    """Change any of plan, access, valid_until, status, grace_full_days, read_only_days, retention_days, exams, name.
+    """Change any of plan, access, valid_until, status, grace_full_days, read_only_days, retention_days, paper_cap,
+    exams, name. paper_cap: a whole number of tests per exam a month, or empty / 0 for no limit.
     A JEE, MHT CET or NEET package always has that package's exams, whatever exams are sent."""
     iid = _iid(conn, slug)
     sets, args, done = [], [], {}
@@ -292,6 +327,13 @@ def update_licence(conn, slug, changes, actor="system"):
         sets.append(f"{key} = ?")
         args.append(value)
         done[key] = value
+    if "paper_cap" in changes:
+        cap = clean_cap(changes["paper_cap"])
+        old = conn.execute("SELECT paper_cap FROM licences WHERE institute_id = ?", (iid,)).fetchone()["paper_cap"]
+        if cap != old:
+            sets.append("paper_cap = ?")
+            args.append(cap)
+            done["paper_cap"] = cap
     if sets:
         conn.execute(f"UPDATE licences SET {', '.join(sets)}, updated_at = ? WHERE institute_id = ?", args + [time.time(), iid])
     if changes.get("exams") is not None:
@@ -356,6 +398,64 @@ def bump(conn, slug, metric, n=1):
     conn.execute("INSERT INTO usage (institute_id, day, metric, n) VALUES (?, ?, ?, ?) "
                  "ON CONFLICT (institute_id, day, metric) DO UPDATE SET n = n + excluded.n",
                  (row["id"], today_ist().isoformat(), metric, int(n)))
+
+
+# ----------------------------------------------------------------------------------------------
+# Monthly test cap
+# ----------------------------------------------------------------------------------------------
+
+def clean_cap(value):
+    """A cap as stored: a whole number of 1 or more, or None for no limit (empty, None or 0)."""
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return None
+    try:
+        value = int(value)
+    except (TypeError, ValueError):
+        raise ControlError("The test limit is a whole number, or empty for no limit.")
+    if value < 0 or value > 100000:
+        raise ControlError("The test limit must be between 0 and 100000 (0 or empty means no limit).")
+    return value or None
+
+
+def month_ist(today=None):
+    return (today or today_ist()).isoformat()[:7]
+
+
+def tests_month(conn, institute_id, cap, today=None):
+    """This month's finished tests: {month, cap, exams: {exam: used}, near: [exams with CAP_WARN_LEFT or fewer left]}."""
+    month = month_ist(today)
+    used = {r[0]: r[1] for r in conn.execute(
+        "SELECT exam, COUNT(*) FROM test_counts WHERE institute_id = ? AND month = ? GROUP BY exam", (institute_id, month))}
+    near = sorted(e for e, n in used.items() if cap and cap - n <= CAP_WARN_LEFT)
+    return {"month": month, "cap": cap, "exams": used, "near": near}
+
+
+def check_test_cap(conn, slug, exam, unit, today=None):
+    """Raise ControlError when finishing `unit` would go over the institute's cap for `exam` this month.
+    A unit already counted this month (another subject paper of the same test) always goes through."""
+    row = conn.execute("SELECT i.id, l.paper_cap FROM institutes i JOIN licences l ON l.institute_id = i.id WHERE i.slug = ?",
+                       (slug,)).fetchone()
+    if not row or not row["paper_cap"]:
+        return
+    month = month_ist(today)
+    if conn.execute("SELECT 1 FROM test_counts WHERE institute_id = ? AND month = ? AND unit = ?",
+                    (row["id"], month, unit)).fetchone():
+        return
+    used = conn.execute("SELECT COUNT(*) FROM test_counts WHERE institute_id = ? AND month = ? AND exam = ?",
+                        (row["id"], month, exam)).fetchone()[0]
+    if used >= row["paper_cap"]:
+        name = EXAM_NAMES.get(exam, exam or "this exam")
+        raise ControlError(f"This month's limit of {row['paper_cap']} finished tests for {name} is used up. "
+                           "Your institute admin can ask Qrafted to raise it, or finalize this paper from the 1st of next month.")
+
+
+def record_test(conn, slug, exam, unit, today=None):
+    """Count `unit` as one finished test for `exam` this month (once)."""
+    row = conn.execute("SELECT id FROM institutes WHERE slug = ?", (slug,)).fetchone()
+    if not row:
+        return
+    conn.execute("INSERT OR IGNORE INTO test_counts (institute_id, month, exam, unit, at) VALUES (?, ?, ?, ?, ?)",
+                 (row["id"], month_ist(today), exam or "", unit, time.time()))
 
 
 # ----------------------------------------------------------------------------------------------

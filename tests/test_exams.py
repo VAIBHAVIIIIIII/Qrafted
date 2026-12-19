@@ -348,16 +348,18 @@ class ExamHttpTests(ServerCase):
         eid = res["id"]
         status, mine = teacher.json("GET", "/api/my/exams")
         self.assertIn("Mock AAA", [s["exam"] for s in mine["sections"]])
-        self.assertEqual(admin.json("GET", "/api/my/exams")[0], 403)
+        self.assertIn("Mock AAA", [s["exam"] for s in admin.json("GET", "/api/my/exams")[1]["sections"]])  # the head admin may make any
         sec = next(s["id"] for s in mine["sections"] if s["exam"] == "Mock AAA")
         status, res = teacher.json("POST", f"/api/ws/{info['ws']}/generate", {"template_id": tpl, "topic_ids": topics, "exam_section_id": sec})
         self.assertEqual(status, 200, res)
         pid = res["paper_id"]
         self.assertEqual(admin.json("GET", f"/api/admin/exams/{eid}/paper")[0], 409)  # not in yet
-        self.assertEqual(admin.json("GET", f"/api/papers/{pid}")[0], 403)  # admins never see drafts
+        self.assertEqual(admin.json("GET", f"/api/papers/{pid}")[0], 200)  # the head admin may open every bank and paper
         status, paper = teacher.json("GET", f"/api/papers/{pid}")
         self.assertEqual(paper["exam"]["name"], "Mock AAA")
-        self.assertEqual(teacher.json("POST", f"/api/papers/{pid}/finalize", {})[0], 200)
+        self.assertEqual(teacher.json("POST", f"/api/papers/{pid}/finalize", {})[0], 403)  # not their own paper
+        self.assertEqual(teacher.json("GET", f"/api/papers/{pid}?print=1")[0], 403)  # paper makers do not print
+        self.assertEqual(admin.json("POST", f"/api/papers/{pid}/finalize", {})[0], 200)
         status, e = admin.json("GET", f"/api/admin/exams/{eid}")
         self.assertTrue(e["complete"])
         self.assertEqual(admin.json("DELETE", f"/api/admin/templates/{tpl}")[0], 400)  # in use by the exam

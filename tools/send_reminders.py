@@ -13,6 +13,9 @@ import os
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import envfile  # noqa: E402
+
+envfile.load()  # the same settings as the app (.env next to it)
 import exams  # noqa: E402
 import tenancy  # noqa: E402
 

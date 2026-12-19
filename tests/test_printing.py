@@ -52,7 +52,7 @@ class TemplateTests(ExamWorld):
         tpl = printing.load(self.conn)
         self.assertTrue(tpl["logo_url"].startswith("/api/print/logo?v="))
         mime, data = printing.logo(self.conn)
-        self.assertEqual(mime, "image/jpeg")  # compressed like every picture
+        self.assertIn(mime, ("image/jpeg", "image/png"))  # compressed like every picture (a flat drawing stays PNG)
         for bad in (b"", b"GIF89a....", b"<svg onload=alert(1)>", b"\x89PNG broken"):
             with self.assertRaises(printing.PrintError):
                 printing.set_logo(self.conn, bad)
@@ -84,8 +84,16 @@ class PrintHttpTests(ServerCase):
         other.login("beta", "admin")
         status, tpl = teacher.json("GET", "/api/print/template")
         self.assertEqual((status, tpl["institute_name"]), (200, "Print AAA"))  # teachers print with it
-        self.assertEqual(teacher.json("PUT", "/api/admin/print/template", {"institute_name": "Hacked"})[0], 403)
-        self.assertEqual(teacher.request("POST", "/api/admin/print/logo", raw=png())[0], 403)
+        # a person with no print permission cannot change it (the teacher owns a bank, so they may)
+        conn = tenancy.connect("alpha")
+        import db
+        db.create_user(conn, "noprint", "No Print", "pass-word-1", "teacher")
+        conn.commit()
+        conn.close()
+        noprint = self.client()
+        self.assertEqual(noprint.login("alpha", "noprint", "pass-word-1")[0], 200)
+        self.assertEqual(noprint.json("PUT", "/api/admin/print/template", {"institute_name": "Hacked"})[0], 403)
+        self.assertEqual(noprint.request("POST", "/api/admin/print/logo", raw=png())[0], 403)
         status, saved = admin.json("PUT", "/api/admin/print/template", dict(tpl, layout="two", institute_name="Alpha Academy"))
         self.assertEqual((status, saved["layout"]), (200, "two"))
         self.assertEqual(admin.json("PUT", "/api/admin/print/template", dict(tpl, layout="sideways"))[0], 400)
@@ -112,7 +120,7 @@ class PrintHttpTests(ServerCase):
         admin.login("alpha", "admin")
         conn = tenancy.connect("alpha")
         batch = conn.execute("SELECT batch_id FROM workspaces WHERE id = ?", (info["ws"],)).fetchone()[0]
-        tpl = conn.execute("SELECT id FROM templates LIMIT 1").fetchone()[0]
+        tpl = conn.execute("SELECT id FROM templates ORDER BY id LIMIT 1").fetchone()[0]
         conn.close()
         status, res = admin.json("POST", "/api/admin/exams", {"name": "Timed", "exam_date": (self.today + timedelta(days=3)).isoformat(),
                                                              "batch_id": batch, "template_id": tpl, "workspace_ids": [info["ws"]], "duration": "1 hour"})

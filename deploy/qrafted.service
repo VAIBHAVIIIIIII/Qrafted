@@ -14,6 +14,8 @@ ExecStart=/usr/bin/python3 -s /opt/qrafted/server.py --host 127.0.0.1 --port 800
 Restart=on-failure
 RestartSec=3
 TimeoutStopSec=20
+# Up to 1000 students in an online test at once each hold a connection: allow more than the usual 1024 open files.
+LimitNOFILE=16384
 UMask=0077
 
 # The program can write only to its data folder; everything else is read-only or hidden.

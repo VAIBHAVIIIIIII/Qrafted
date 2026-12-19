@@ -477,12 +477,12 @@ def fill(conn, ws_id, topic_ids, n_mcq=14, n_num=8, n_multi=5):
     return added + fill_extras(conn, ws_id, topic_ids)
 
 
-def open_institute(slug):
+def open_institute(slug, name="Demo institute"):
     """The demo institute's database, created (with a one-year licence for all exams) when it is missing."""
     cc = control.connect()
     control.init(cc)
     if not control.institute(cc, slug):
-        control.add_institute(cc, slug, "Demo institute", (control.today_ist() + timedelta(days=365)).isoformat(),
+        control.add_institute(cc, slug, name, (control.today_ist() + timedelta(days=365)).isoformat(),
                               list(control.EXAMS), actor="seed_demo")
         cc.commit()
     cc.close()
@@ -505,8 +505,9 @@ def control_exams(slug):
 def main():
     parser = argparse.ArgumentParser(description="Fill an institute with demo teachers and questions.")
     parser.add_argument("--institute", default="demo", help="institute code (default demo)")
+    parser.add_argument("--name", default="Demo institute", help="the institute's name when it is created")
     args = parser.parse_args()
-    conn = open_institute(args.institute)
+    conn = open_institute(args.institute, args.name)
     for name in ("Batch A", "Batch B"):
         conn.execute("INSERT OR IGNORE INTO batches (name) VALUES (?)", (name,))
     # The demo chapters are master syllabus topics (the institute's exams decide which are available).

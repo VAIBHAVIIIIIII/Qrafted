@@ -57,14 +57,14 @@ def add(conn, ws, topic_id, text, qtype="mcq_single", difficulty=1):
 class MasterListTests(unittest.TestCase):
     def test_files_parse_into_a_consistent_list(self):
         m = syllabus.load()
-        self.assertEqual(set(m["subjects"]), {"physics", "chemistry", "mathematics", "biology"})
+        self.assertEqual(set(m["subjects"]), {"physics", "chemistry", "mathematics", "biology", "botany", "zoology"})
         self.assertGreater(len(m["topics"]), 150)
         for key, t in m["topics"].items():
             self.assertTrue(key.startswith(t["subject"] + "."), key)
             self.assertTrue(t["exams"] and set(t["exams"]) <= set(control.EXAMS), key)
             self.assertTrue(t["keywords"], f"{key} has no official keywords")
         # each exam has the subjects it really has
-        self.assertEqual(syllabus.subjects_for(["NEET"]), ["biology", "chemistry", "physics"])
+        self.assertEqual(syllabus.subjects_for(["NEET"]), ["botany", "chemistry", "physics", "zoology"])
         self.assertEqual(syllabus.subjects_for(["JEE_MAIN"]), ["chemistry", "mathematics", "physics"])
         self.assertEqual(syllabus.subjects_for(["JEE_ADV"]), ["chemistry", "mathematics", "physics"])
         self.assertEqual(syllabus.subjects_for(["MHT_CET"]), ["biology", "chemistry", "mathematics", "physics"])
@@ -111,7 +111,20 @@ class SyncTests(unittest.TestCase):
         self.assertEqual(topic(conn, ADV_ONLY)["active"], 0)
 
         syllabus.sync_institute(conn, ["JEE_MAIN", "NEET"])
-        self.assertTrue(conn.execute("SELECT 1 FROM subjects WHERE master_key = 'biology'").fetchone())
+        self.assertTrue(conn.execute("SELECT 1 FROM subjects WHERE master_key = 'botany'").fetchone())
+        self.assertTrue(conn.execute("SELECT 1 FROM subjects WHERE master_key = 'zoology'").fetchone())
+        self.assertFalse(conn.execute("SELECT 1 FROM subjects WHERE master_key = 'biology'").fetchone())
+        # one bank per subject of each exam, made once
+        banks = lambda: sorted((r[0], r[1]) for r in conn.execute(  # noqa: E731
+            "SELECT w.exam, s.master_key FROM workspaces w JOIN subjects s ON s.id = w.subject_id"))
+        self.assertIn(("NEET", "botany"), banks())
+        self.assertIn(("NEET", "zoology"), banks())
+        self.assertIn(("JEE_MAIN", "mathematics"), banks())
+        self.assertIn(("JEE_ADV", "physics"), banks())  # kept after JEE Advanced was dropped
+        self.assertNotIn(("NEET", "mathematics"), banks())
+        before = banks()
+        syllabus.sync_institute(conn, ["JEE_MAIN", "NEET"])
+        self.assertEqual(banks(), before)
 
     def test_old_names_are_adopted_and_custom_topics_kept(self):
         conn = db.connect(os.path.join(tempfile.mkdtemp(), "i.db"))
@@ -281,9 +294,10 @@ class TopicHttpTests(ServerCase):
         c = self.client()
         c.login("alpha", "admin")
         names = lambda: {s["name"] for s in c.json("GET", "/api/admin/overview")[1]["subjects"]}  # noqa: E731
-        self.assertNotIn("Biology", names())
+        self.assertNotIn("Botany", names())
         self.set_licence("alpha", exams=["JEE_MAIN", "NEET"])
-        self.assertIn("Biology", names())
+        self.assertIn("Botany", names())
+        self.assertIn("Zoology", names())
 
     def test_teacher_sorting_routes_stay_in_the_institute(self):
         seed("alpha", "AAA", self.days(200))

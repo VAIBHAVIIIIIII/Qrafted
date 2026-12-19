@@ -43,9 +43,17 @@ CREATE TABLE IF NOT EXISTS devices (
     revoked_at REAL
 );
 CREATE INDEX IF NOT EXISTS idx_devices_user ON devices (user_id);
+-- exam: the exam domain the batch prepares for ('' = any)
 CREATE TABLE IF NOT EXISTS batches (
     id INTEGER PRIMARY KEY,
-    name TEXT NOT NULL UNIQUE COLLATE NOCASE
+    name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    exam TEXT NOT NULL DEFAULT ''
+);
+-- the exams a batch is tagged with (always including batches.exam, its main exam)
+CREATE TABLE IF NOT EXISTS batch_exams (
+    batch_id INTEGER NOT NULL REFERENCES batches(id) ON DELETE CASCADE,
+    exam TEXT NOT NULL,
+    PRIMARY KEY (batch_id, exam)
 );
 -- master_key: the master syllabus subject (physics, chemistry, mathematics, biology), or NULL for a custom one
 CREATE TABLE IF NOT EXISTS subjects (
@@ -69,13 +77,58 @@ CREATE TABLE IF NOT EXISTS topics (
     UNIQUE (subject_id, name)
 );
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
--- One workspace = one subject for one batch, owned by one teacher.
+-- One workspace = one question bank: one subject of one exam domain (JEE_MAIN, NEET, ...), shared by everyone who has
+-- a permission on it (grants). teacher_id and batch_id are set only on banks from before exam domains: such a
+-- bank was one teacher's, for one batch, and its papers default to that batch.
 CREATE TABLE IF NOT EXISTS workspaces (
     id INTEGER PRIMARY KEY,
-    teacher_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    exam TEXT NOT NULL DEFAULT '',
     subject_id INTEGER NOT NULL REFERENCES subjects(id) ON DELETE CASCADE,
+    teacher_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+    batch_id INTEGER REFERENCES batches(id) ON DELETE SET NULL
+);
+-- What a person may do in a bank. perm: questions (add, edit, delete), review_questions, review_papers, generate, print
+CREATE TABLE IF NOT EXISTS grants (
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    workspace_id INTEGER NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    perm TEXT NOT NULL,
+    PRIMARY KEY (user_id, workspace_id, perm)
+);
+-- Exam admins: everything in the banks, batches and exams of their exam domain, and they give the permissions there.
+CREATE TABLE IF NOT EXISTS exam_admins (
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    exam TEXT NOT NULL,
+    PRIMARY KEY (user_id, exam)
+);
+-- Which questions a batch has had. No row = fresh. A question is never repeated for a batch until its topic's round
+-- runs out (see engine.py); a paper for several batches counts for each of them.
+CREATE TABLE IF NOT EXISTS question_usage (
     batch_id INTEGER NOT NULL REFERENCES batches(id) ON DELETE CASCADE,
-    UNIQUE (subject_id, batch_id)
+    question_id INTEGER NOT NULL REFERENCES questions(id) ON DELETE CASCADE,
+    status TEXT NOT NULL DEFAULT 'fresh' CHECK (status IN ('fresh', 'used', 'set_aside')),
+    aside_count INTEGER NOT NULL DEFAULT 0,
+    times_used INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (batch_id, question_id)
+);
+CREATE INDEX IF NOT EXISTS idx_usage_q ON question_usage (question_id);
+-- A question may belong to more topics than its main one (questions.topic_id): it shows and is drawn under each.
+CREATE TABLE IF NOT EXISTS question_topics (
+    question_id INTEGER NOT NULL REFERENCES questions(id) ON DELETE CASCADE,
+    topic_id INTEGER NOT NULL REFERENCES topics(id) ON DELETE CASCADE,
+    PRIMARY KEY (question_id, topic_id)
+);
+CREATE INDEX IF NOT EXISTS idx_qtopics_topic ON question_topics (topic_id);
+-- The batches a paper is made for (one or more).
+CREATE TABLE IF NOT EXISTS paper_batches (
+    paper_id INTEGER NOT NULL REFERENCES papers(id) ON DELETE CASCADE,
+    batch_id INTEGER NOT NULL REFERENCES batches(id) ON DELETE CASCADE,
+    PRIMARY KEY (paper_id, batch_id)
+);
+-- The batches an exam is for (one or more).
+CREATE TABLE IF NOT EXISTS exam_batches (
+    exam_id INTEGER NOT NULL REFERENCES exams(id) ON DELETE CASCADE,
+    batch_id INTEGER NOT NULL REFERENCES batches(id) ON DELETE CASCADE,
+    PRIMARY KEY (exam_id, batch_id)
 );
 CREATE TABLE IF NOT EXISTS templates (
     id INTEGER PRIMARY KEY,
@@ -91,8 +144,7 @@ CREATE TABLE IF NOT EXISTS passages (
     figure_id INTEGER REFERENCES figures(id) ON DELETE SET NULL,
     created_at REAL NOT NULL DEFAULT (strftime('%s', 'now'))
 );
--- status: fresh = can be picked, used = appeared in a finalized paper this cycle,
---         set_aside = teacher asked to replace it (see engine.py for the return rule)
+-- status, aside_count, times_used: from before per-batch usage; question_usage holds them now (kept for old copies)
 CREATE TABLE IF NOT EXISTS questions (
     id INTEGER PRIMARY KEY,
     workspace_id INTEGER NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
@@ -130,6 +182,20 @@ CREATE TABLE IF NOT EXISTS questions (
     aside_count INTEGER NOT NULL DEFAULT 0,
     times_used INTEGER NOT NULL DEFAULT 0,
     created_at REAL NOT NULL DEFAULT (strftime('%s', 'now')),
+    -- question review: approved questions go into papers; pending ones wait for someone with review_questions
+    review TEXT NOT NULL DEFAULT 'approved',
+    review_note TEXT NOT NULL DEFAULT '',
+    added_by INTEGER,
+    -- 1 = starred by a reviewer: always counts as fresh, even after it was used
+    starred INTEGER NOT NULL DEFAULT 0,
+    -- single correct questions: 'numerical' (to be solved) or 'theory' (factual); '' = not said
+    nature TEXT NOT NULL DEFAULT '',
+    -- Dec 17: the book or material it came from (Narayana, MTG...), free text; its exercise level 1-4 (0 = not given);
+    -- error_bank = 1 when half or more of a batch got it wrong in an online test (error_rate is that share, 0-100)
+    material TEXT NOT NULL DEFAULT '',
+    level INTEGER NOT NULL DEFAULT 0,
+    error_bank INTEGER NOT NULL DEFAULT 0,
+    error_rate REAL,
     UNIQUE (workspace_id, text_key)
 );
 CREATE INDEX IF NOT EXISTS idx_q_pool ON questions (workspace_id, topic_id, qtype, status);
@@ -148,7 +214,11 @@ CREATE TABLE IF NOT EXISTS papers (
     created_at REAL NOT NULL DEFAULT (strftime('%s', 'now')),
     finalized_at REAL,
     -- the exam section this paper is made for (phase 5): finalizing it submits it to the admin
-    exam_section_id INTEGER REFERENCES exam_sections(id) ON DELETE SET NULL
+    exam_section_id INTEGER REFERENCES exam_sections(id) ON DELETE SET NULL,
+    created_by INTEGER,
+    -- paper review: '' (none asked), pending (waiting for a reviewer), returned (with review_note), approved
+    review_state TEXT NOT NULL DEFAULT '',
+    review_note TEXT NOT NULL DEFAULT ''
 );
 -- part: 'cur' = from the running cycle, 'next' = taken after the topic's cycle ran out
 -- source_kind: 'own' = a question of the bank (question_id), 'library' = a PYQ library question (lib_qid)
@@ -165,15 +235,26 @@ CREATE TABLE IF NOT EXISTS paper_items (
     CHECK ((source_kind = 'own' AND question_id IS NOT NULL AND lib_qid IS NULL) OR
            (source_kind = 'library' AND lib_qid IS NOT NULL AND question_id IS NULL))
 );
--- Use of the read-only PYQ library (data/library.db) in one workspace. No row = fresh. The library question itself
+-- The rendered own-bank content and assets are retained as approved, independently of later bank edits.
+CREATE TABLE IF NOT EXISTS paper_snapshots (
+    paper_id INTEGER PRIMARY KEY REFERENCES papers(id) ON DELETE CASCADE,
+    data TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS paper_snapshot_figures (
+    paper_id INTEGER NOT NULL REFERENCES papers(id) ON DELETE CASCADE,
+    figure_id INTEGER NOT NULL,
+    PRIMARY KEY (paper_id, figure_id)
+);
+CREATE INDEX IF NOT EXISTS idx_snapshot_figure ON paper_snapshot_figures (figure_id);
+-- Use of the read-only PYQ library (data/library.db) by one batch. No row = fresh. The library question itself
 -- is never copied here; lib_qid is its id in the library.
 CREATE TABLE IF NOT EXISTS library_usage (
-    workspace_id INTEGER NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    batch_id INTEGER NOT NULL REFERENCES batches(id) ON DELETE CASCADE,
     lib_qid INTEGER NOT NULL,
     status TEXT NOT NULL DEFAULT 'fresh' CHECK (status IN ('fresh', 'used', 'set_aside')),
     aside_count INTEGER NOT NULL DEFAULT 0,
     times_used INTEGER NOT NULL DEFAULT 0,
-    PRIMARY KEY (workspace_id, lib_qid)
+    PRIMARY KEY (batch_id, lib_qid)
 );
 -- A diagram stored as an image file (data/figures/<workspace>/<id>.png). One question can carry one figure.
 CREATE TABLE IF NOT EXISTS figures (
@@ -182,6 +263,11 @@ CREATE TABLE IF NOT EXISTS figures (
     ext TEXT NOT NULL,
     width INTEGER NOT NULL DEFAULT 0,
     height INTEGER NOT NULL DEFAULT 0,
+    -- how wide it shows: percent of the text width (0 = default), so it scales with any screen
+    scale INTEGER NOT NULL DEFAULT 0,
+    -- 1 = the picture is the whole question as printed (text and diagram, as NTA papers print them): it shows alone,
+    -- across the full width, and the typed text is kept only for search, tagging and duplicates
+    whole INTEGER NOT NULL DEFAULT 0,
     created_at REAL NOT NULL DEFAULT (strftime('%s', 'now'))
 );
 -- An upload (PDF or photos) being read and reviewed. Nothing reaches the bank until the teacher saves it.
@@ -201,7 +287,12 @@ CREATE TABLE IF NOT EXISTS import_batches (
     -- answer key and solution entries Gemini found on scanned pages: [{"number", "answer", "solution"}]
     answer_key TEXT NOT NULL DEFAULT '[]',
     -- what reading found (counts of questions, answers from the key, ...), for the review screen
-    report TEXT NOT NULL DEFAULT '{}'
+    report TEXT NOT NULL DEFAULT '{}',
+    -- how questions get their topic: {"topic_id": n} (all from one topic, AI sets only the difficulty) or
+    -- {"route": [workspace ids]} (all subjects of an exam: each question goes to its subject's bank)
+    options TEXT NOT NULL DEFAULT '{}',
+    -- the background reader's state (readqueue.py): {"state", "message", "failed": [chunks], "retry_at", ...}
+    progress TEXT NOT NULL DEFAULT '{}'
 );
 CREATE TABLE IF NOT EXISTS staged_questions (
     id INTEGER PRIMARY KEY,
@@ -282,6 +373,22 @@ CREATE TABLE IF NOT EXISTS print_assets (
     data BLOB NOT NULL,
     updated_at REAL NOT NULL
 );
+-- Dec 2026: saved first pages. A photo of the institute's own first page, with boxes where the exam's details go.
+-- domain: the exam it belongs to ('' = every exam). boxes: JSON list of {field, x, y, w, h, size, align, bold},
+-- x/y/w/h as fractions of the photo.
+CREATE TABLE IF NOT EXISTS first_pages (
+    id INTEGER PRIMARY KEY,
+    domain TEXT NOT NULL DEFAULT '',
+    name TEXT NOT NULL,
+    mime TEXT NOT NULL,
+    image BLOB NOT NULL,
+    width INTEGER NOT NULL DEFAULT 0,
+    height INTEGER NOT NULL DEFAULT 0,
+    boxes TEXT NOT NULL DEFAULT '[]',
+    instructions TEXT NOT NULL DEFAULT '',
+    created_by INTEGER,
+    updated_at REAL NOT NULL DEFAULT (strftime('%s', 'now'))
+);
 """
 
 # Patterns are per subject: each teacher generates only their own subject's part of a paper. The exam patterns are
@@ -301,18 +408,24 @@ CUSTOM_EXAMPLES = {
 }
 
 
-def connect(path=None):
+def connect(path=None, shared=False):
+    """shared: the connection may be handed from one thread to the next (one at a time), as a pooled one is."""
     path = path or DB_PATH
     if path != ":memory:":
         os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     if path == ":memory:":
-        conn = sqlite3.connect(path, timeout=15)
+        conn = sqlite3.connect(path, timeout=15, check_same_thread=not shared)
     else:  # a URI connection, so that the PYQ library can be attached read-only (see library.py)
-        conn = sqlite3.connect("file:" + urllib.parse.quote(os.path.abspath(path)), timeout=15, uri=True)
+        conn = sqlite3.connect("file:" + urllib.parse.quote(os.path.abspath(path)), timeout=15, uri=True,
+                               check_same_thread=not shared)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
     if path != ":memory:":
-        conn.execute("PRAGMA journal_mode = WAL")
+        # WAL is fastest; hosts whose disks are network storage (PythonAnywhere) set QRAFTED_SQLITE_JOURNAL=DELETE
+        wal = os.environ.get("QRAFTED_SQLITE_JOURNAL", "").upper() != "DELETE"
+        conn.execute("PRAGMA journal_mode = " + ("WAL" if wal else "DELETE"))
+        if wal:  # with WAL this cannot damage the database; a power cut may lose only the last second's saves
+            conn.execute("PRAGMA synchronous = NORMAL")
     return conn
 
 
@@ -436,6 +549,19 @@ def migrate(conn):
         conn.execute("ALTER TABLE papers ADD COLUMN exam_section_id INTEGER REFERENCES exam_sections(id) ON DELETE SET NULL")
     if "email" not in {row["name"] for row in conn.execute("PRAGMA table_info(users)")}:
         conn.execute("ALTER TABLE users ADD COLUMN email TEXT NOT NULL DEFAULT ''")
+    if "options" not in {row["name"] for row in conn.execute("PRAGMA table_info(import_batches)")}:  # Dec 2026: fixed topic / all subjects
+        conn.execute("ALTER TABLE import_batches ADD COLUMN options TEXT NOT NULL DEFAULT '{}'")
+    if "note" not in {row["name"] for row in conn.execute("PRAGMA table_info(paper_items)")}:  # Dec 2026: a reviewer's note on one question
+        conn.execute("ALTER TABLE paper_items ADD COLUMN note TEXT NOT NULL DEFAULT ''")
+    if "paused" not in {row["name"] for row in conn.execute("PRAGMA table_info(users)")}:  # Dec 2026: pause instead of delete
+        conn.execute("ALTER TABLE users ADD COLUMN paused INTEGER NOT NULL DEFAULT 0")
+    exam_cols = {row["name"] for row in conn.execute("PRAGMA table_info(exams)")}
+    if "test_type" not in exam_cols:  # Dec 2026: saved first pages
+        conn.execute("ALTER TABLE exams ADD COLUMN test_type TEXT NOT NULL DEFAULT ''")
+    if "first_page_id" not in exam_cols:
+        conn.execute("ALTER TABLE exams ADD COLUMN first_page_id INTEGER")
+    if "papers_due" not in exam_cols:  # Dec 2026: the day the subject papers are due (reminders go by it); '' = the exam day
+        conn.execute("ALTER TABLE exams ADD COLUMN papers_due TEXT NOT NULL DEFAULT ''")
     # phase 4: solution pictures, unverified AI drafts, Word uploads and reading without AI
     q_cols = {row["name"] for row in conn.execute("PRAGMA table_info(questions)")}
     if "solution_figure_id" not in q_cols:
@@ -458,11 +584,110 @@ def migrate(conn):
             conn.commit()
         finally:
             conn.execute("PRAGMA foreign_keys = ON")
+    _migrate_to_banks(conn)
     batch_cols = {row["name"] for row in conn.execute("PRAGMA table_info(import_batches)")}
     for col, ddl in (("reader", "TEXT NOT NULL DEFAULT 'ai'"), ("answer_key", "TEXT NOT NULL DEFAULT '[]'"),
-                     ("report", "TEXT NOT NULL DEFAULT '{}'")):
+                     ("report", "TEXT NOT NULL DEFAULT '{}'"), ("progress", "TEXT NOT NULL DEFAULT '{}'")):
         if col not in batch_cols:
             conn.execute(f"ALTER TABLE import_batches ADD COLUMN {col} {ddl}")
+    repair_latex_controls(conn)  # Dec 19 2026: "\\text{KOH}" read as a tab and "ext{KOH}"
+
+
+PERMS = ("questions", "review_questions", "review_papers", "generate", "print")
+
+
+def _add_columns(conn, table, columns):
+    have = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}
+    for col, ddl in columns:
+        if col not in have:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {ddl}")
+
+
+def repair_latex_controls(conn):
+    """Questions read before Dec 19 2026 can hold LaTeX commands broken into control characters (a tab and "ext"
+    where "\\text" was). Put the commands back in the bank, its paragraphs and the uploads waiting for review.
+    Cheap to run at every start: only rows with such a character are read."""
+    import ai
+    fixed = 0
+    bad = "char(9), char(12), char(8), char(13)"
+    for table, cols in (("questions", ("text", "opt_a", "opt_b", "opt_c", "opt_d", "solution")), ("passages", ("text",))):
+        have = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})")}
+        cols = [c for c in cols if c in have]
+        if not cols:
+            continue
+        where = " OR ".join(f"({c} LIKE '%$%' AND ({' OR '.join(f'instr({c}, {ch}) > 0' for ch in bad.split(', ') + ['char(10)'])}))"
+                            for c in cols)
+        for row in conn.execute(f"SELECT id, {', '.join(cols)} FROM {table} WHERE {where}").fetchall():
+            new = {c: ai.fix_latex_controls(row[c]) for c in cols}
+            changed = {c: v for c, v in new.items() if v != row[c]}
+            if changed:
+                conn.execute(f"UPDATE {table} SET {', '.join(c + ' = ?' for c in changed)} WHERE id = ?",
+                             list(changed.values()) + [row["id"]])
+                fixed += 1
+    if conn.execute("SELECT name FROM sqlite_master WHERE name = 'staged_questions'").fetchone():
+        for row in conn.execute("SELECT id, data FROM staged_questions WHERE status = 'pending' AND data LIKE '%$%'").fetchall():
+            if not any(e in row["data"] for e in ("\\t", "\\f", "\\b", "\\r", "\\n")):
+                continue
+            try:
+                data = json.loads(row["data"])
+            except ValueError:
+                continue
+            new = ai._fix_tree(data)
+            if new != data:
+                conn.execute("UPDATE staged_questions SET data = ? WHERE id = ?", (json.dumps(new), row["id"]))
+                fixed += 1
+    return fixed
+
+
+def _migrate_to_banks(conn):
+    """Exam domains: a workspace (one teacher, one subject, one batch) becomes a bank; its teacher keeps every
+    permission on it, and its question states become the usage of its batch."""
+    _add_columns(conn, "questions", (("review", "TEXT NOT NULL DEFAULT 'approved'"), ("review_note", "TEXT NOT NULL DEFAULT ''"),
+                                     ("added_by", "INTEGER"), ("starred", "INTEGER NOT NULL DEFAULT 0"),
+                                     ("nature", "TEXT NOT NULL DEFAULT ''")))
+    _add_columns(conn, "papers", (("created_by", "INTEGER"), ("review_state", "TEXT NOT NULL DEFAULT ''"),
+                                  ("review_note", "TEXT NOT NULL DEFAULT ''")))
+    _add_columns(conn, "batches", (("exam", "TEXT NOT NULL DEFAULT ''"),))
+    _add_columns(conn, "exams", (("domain", "TEXT NOT NULL DEFAULT ''"), ("sent_to_print_at", "REAL"), ("sent_to_print_by", "INTEGER")))
+    _add_columns(conn, "figures", (("scale", "INTEGER NOT NULL DEFAULT 0"), ("whole", "INTEGER NOT NULL DEFAULT 0")))
+    _add_columns(conn, "questions", (("material", "TEXT NOT NULL DEFAULT ''"), ("level", "INTEGER NOT NULL DEFAULT 0"),
+                                     ("error_bank", "INTEGER NOT NULL DEFAULT 0"), ("error_rate", "REAL")))
+    if "exam" in {row["name"] for row in conn.execute("PRAGMA table_info(workspaces)")}:
+        return
+    conn.commit()
+    conn.execute("PRAGMA foreign_keys = OFF")
+    try:
+        # build the new table under another name and swap it in: renaming the old one away would make SQLite point
+        # every foreign key (questions, papers, ...) at the old copy
+        create = SCHEMA[SCHEMA.index("CREATE TABLE IF NOT EXISTS workspaces"):]
+        conn.execute(create[:create.index(");") + 2].replace("workspaces", "workspaces_new", 1))
+        conn.execute("INSERT INTO workspaces_new (id, exam, subject_id, teacher_id, batch_id) "
+                     "SELECT id, '', subject_id, teacher_id, batch_id FROM workspaces")
+        conn.execute("DROP TABLE workspaces")
+        conn.execute("ALTER TABLE workspaces_new RENAME TO workspaces")
+        for perm in PERMS:
+            conn.execute("INSERT OR IGNORE INTO grants (user_id, workspace_id, perm) "
+                         "SELECT teacher_id, id, ? FROM workspaces WHERE teacher_id IS NOT NULL", (perm,))
+        conn.execute("INSERT OR IGNORE INTO question_usage (batch_id, question_id, status, aside_count, times_used) "
+                     "SELECT w.batch_id, q.id, q.status, q.aside_count, q.times_used FROM questions q "
+                     "JOIN workspaces w ON w.id = q.workspace_id "
+                     "WHERE w.batch_id IS NOT NULL AND (q.status != 'fresh' OR q.times_used > 0)")
+        if "workspace_id" in {row["name"] for row in conn.execute("PRAGMA table_info(library_usage)")}:
+            create = SCHEMA[SCHEMA.index("CREATE TABLE IF NOT EXISTS library_usage"):]
+            conn.execute(create[:create.index(");") + 2].replace("library_usage", "library_usage_new", 1))
+            conn.execute("INSERT OR IGNORE INTO library_usage_new (batch_id, lib_qid, status, aside_count, times_used) "
+                         "SELECT w.batch_id, u.lib_qid, u.status, u.aside_count, u.times_used FROM library_usage u "
+                         "JOIN workspaces w ON w.id = u.workspace_id WHERE w.batch_id IS NOT NULL")
+            conn.execute("DROP TABLE library_usage")
+            conn.execute("ALTER TABLE library_usage_new RENAME TO library_usage")
+        conn.execute("INSERT OR IGNORE INTO paper_batches (paper_id, batch_id) SELECT p.id, w.batch_id FROM papers p "
+                     "JOIN workspaces w ON w.id = p.workspace_id WHERE w.batch_id IS NOT NULL")
+        conn.execute("UPDATE papers SET created_by = (SELECT teacher_id FROM workspaces w WHERE w.id = papers.workspace_id) "
+                     "WHERE created_by IS NULL")
+        conn.execute("INSERT OR IGNORE INTO exam_batches (exam_id, batch_id) SELECT id, batch_id FROM exams")
+        conn.commit()
+    finally:
+        conn.execute("PRAGMA foreign_keys = ON")
 
 
 def init_db(conn, admin_username="admin", admin_password=None, admin_name="Administrator", create_admin=True):
@@ -470,6 +695,15 @@ def init_db(conn, admin_username="admin", admin_password=None, admin_name="Admin
     password if a new admin was created, otherwise None. create_admin=False only brings the schema up to date."""
     conn.executescript(SCHEMA)
     migrate(conn)
+    import cbt  # online tests keep their tables in cbt.py
+    cbt.ensure(conn)
+    import papermarks  # marks of paper tests, for student profiles
+    papermarks.ensure(conn)
+    import topicsview  # chapters each batch has been taught
+    topicsview.ensure(conn)
+    # Dec 2026: batches can be tagged with several exams; the main exam is always one of the tags
+    conn.execute("INSERT OR IGNORE INTO batch_exams (batch_id, exam) SELECT id, exam FROM batches WHERE exam != ''")
+    conn.commit()
     if not conn.execute("SELECT 1 FROM templates").fetchone():  # a new institute: the example, once
         for name, spec in CUSTOM_EXAMPLES.items():
             conn.execute("INSERT INTO templates (name, spec) VALUES (?, ?)", (name, json.dumps(spec)))

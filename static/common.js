@@ -17,14 +17,76 @@ function setTheme(mode) {
 }
 document.documentElement.dataset.theme = document.documentElement.dataset.theme || preferredTheme();
 
-const QTYPE = { mcq_single: 'Single correct', mcq_multi: 'Multiple correct', numerical: 'Numerical', matrix: 'Matrix match' };
+const QTYPE = { mcq_single: 'Single correct', mcq_multi: 'Multiple correct', integer: 'Integer type', numerical: 'Numerical value',
+  matrix: 'Matrix match', assertion_reason: 'Assertion and reason', subjective: 'Descriptive (theory)' };
 // What a paper section can be: a question type, or whole paragraphs with their questions.
 const SECTION_TYPE = Object.assign({}, QTYPE, { comprehension: 'Paragraph questions' });
-const PASSAGE_TYPES = ['mcq_single', 'mcq_multi', 'numerical']; // what a question inside a paragraph can be
+const PASSAGE_TYPES = ['mcq_single', 'mcq_multi', 'integer', 'numerical', 'subjective']; // what a question inside a paragraph can be
+const NO_OPTIONS = ['integer', 'numerical', 'matrix', 'subjective'];  // types without four options
+const NATURE = { '': 'Not said', numerical: 'Numerical (to solve)', theory: 'Factual or theory' };
 const LEVEL = { 1: 'Easy', 2: 'Medium', 3: 'Hard' };
 const STATUS = { fresh: 'Fresh', used: 'Used', set_aside: 'Set aside' };
 
+// A button that sends something to the server can't be pressed again while its request runs, and once the request
+// has worked it reads "✓ ..." and stays off until something near it changes (or a few seconds pass), so nobody
+// sends the same thing twice. Buttons whose own code already sets their text or state are left to that code.
+// Nothing here delays a click: the button only turns off once its request has started.
+let pressedBtn = null;
+document.addEventListener('click', (event) => {
+  const btn = event.target.closest && event.target.closest('button');
+  if (!btn || btn.dataset.repeat != null) return;
+  pressedBtn = btn;  // requests sent in the next few seconds (a handler may read a file first) belong to it
+  setTimeout(() => { if (pressedBtn === btn) pressedBtn = null; }, 3000);
+}, true);
+const DONE_MS = 8000;
+function btnWorkStart() {
+  const btn = pressedBtn;
+  if (!btn || !btn.isConnected) return null;
+  const w = btn._work || (btn._work = { count: 0, label: btn.textContent, wasDisabled: btn.disabled });
+  if (!w.count) { w.label = btn.textContent; w.wasDisabled = false; }
+  w.count += 1;
+  btn.disabled = true;
+  btn.classList.add('is-busy');
+  btn.setAttribute('aria-busy', 'true');
+  return btn;
+}
+function btnWorkEnd(btn, ok) {
+  if (!btn || !btn._work) return;
+  const w = btn._work;
+  w.count = Math.max(0, w.count - 1);
+  // A handler may send several requests in a row: wait a moment before calling the work finished.
+  setTimeout(() => {
+    if (w.count) return;
+    btn.classList.remove('is-busy');
+    btn.removeAttribute('aria-busy');
+    const untouched = btn.textContent === w.label;
+    delete btn._work;
+    if (!btn.isConnected) return;
+    if (!ok || !untouched) { if (untouched) btn.disabled = false; return; }
+    btn.textContent = '\u2713 ' + w.label;
+    btn.classList.add('is-done');
+    const box = btn.closest('.rv, dialog, form, article, .card') || document.body;
+    const undo = () => {
+      box.removeEventListener('input', undo, true); box.removeEventListener('change', undo, true);
+      clearTimeout(timer);
+      if (!btn.classList.contains('is-done')) return;
+      btn.classList.remove('is-done');
+      if (btn.textContent === '\u2713 ' + w.label) btn.textContent = w.label;
+      btn.disabled = false;
+    };
+    const timer = setTimeout(undo, DONE_MS);
+    box.addEventListener('input', undo, true); box.addEventListener('change', undo, true);
+  }, 50);
+}
+
 async function api(method, url, body) {
+  if (method === 'GET') return apiCall(method, url, body);
+  const btn = btnWorkStart();
+  let ok = false;
+  try { const out = await apiCall(method, url, body); ok = true; return out; } finally { btnWorkEnd(btn, ok); }
+}
+
+async function apiCall(method, url, body) {
   const opts = { method, credentials: 'same-origin', headers: {}, cache: 'no-store' };  // data is always fresh
   if (method !== 'GET') {
     opts.headers['Content-Type'] = 'application/json';
@@ -44,9 +106,32 @@ async function api(method, url, body) {
 
 // Send a file as the raw request body. The custom header is what the server checks to know the
 // upload came from these screens.
+// Read a picked file into memory before it is sent. On Android a file chosen from Downloads, Drive or
+// WhatsApp can be a link the browser has not opened yet: sent as it is, it may go up with no length
+// and reach the server empty. Reading it first gives a fixed-size body, and a file that really has
+// nothing in it on this device is caught here with a clear message.
+async function readPicked(blob) {
+  const name = blob.name ? '"' + blob.name + '"' : 'This file';
+  let bytes;
+  try { bytes = await blob.arrayBuffer(); } catch (e) {
+    throw new Error(name + ' could not be opened on this device. Save it to your phone\'s Downloads, then choose it again from Files > Downloads.');
+  }
+  if (!bytes.byteLength) {
+    throw new Error(name + ' is empty on this device (0 bytes). If it came from Drive, WhatsApp or a download that had not finished, open it once or save a copy to Downloads, then choose it again.');
+  }
+  return bytes;
+}
+
 async function uploadFile(url, blob) {
+  const btn = btnWorkStart();
+  let ok = false;
+  try { const out = await uploadCall(url, blob); ok = true; return out; } finally { btnWorkEnd(btn, ok); }
+}
+
+async function uploadCall(url, blob) {
+  const bytes = await readPicked(blob);
   const res = await fetch(url, { method: 'POST', credentials: 'same-origin',
-    headers: { 'X-Qrafted': '1', 'Content-Type': blob.type || 'application/octet-stream' }, body: blob });
+    headers: { 'X-Qrafted': '1', 'Content-Type': blob.type || 'application/octet-stream' }, body: bytes });
   let data = {};
   try { data = await res.json(); } catch (e) { /* empty body */ }
   if (!res.ok) {
@@ -78,8 +163,17 @@ async function shrinkPhoto(file, maxSide = 1800) {
     (b) => (b ? resolve(b) : reject(new Error('Could not prepare the photo.'))), 'image/jpeg', 0.85));
 }
 
+// A diagram is uploaded as it is when it is a PNG of reasonable size (lossless: thin lines and subscripts stay sharp);
+// anything else is shrunk to 2000 px. The server keeps drawings as PNG and photos as JPEG.
+async function shrinkFigure(file) {
+  if ((file.type === 'image/png' || file.type === 'image/webp') && file.size < 5 * 1024 * 1024) return file;
+  return shrinkPhoto(file, 2000);
+}
+
 // replaceChildren / append turn a null argument into the text "null", so null and false are dropped here.
 function put(el, ...nodes) { el.replaceChildren(...nodes.flat(Infinity).filter((n) => n != null && n !== false)); }
+// Like el.append, but skips null and false: a bare append writes them out as the words "null" and "false".
+function addTo(el, ...nodes) { el.append(...nodes.flat(Infinity).filter((n) => n != null && n !== false)); }
 
 // Build DOM without innerHTML so question text can never inject markup.
 function h(tag, attrs, ...kids) {
@@ -109,6 +203,26 @@ const MATH_DELIMS = [
 function typeset(el) {
   if (!window.renderMathInElement || !el) return;
   try { window.renderMathInElement(el, { delimiters: MATH_DELIMS, throwOnError: false }); } catch (e) { /* show raw text */ }
+}
+
+// A figure inside the text: [[fig:12]] or [[fig:12|40]] (40 = percent of the text width; 50 when left out).
+const FIG_TOKEN = /\[\[fig:(\d+)(?:\|(\d{1,3}))?\]\]/g;
+let FIGURE_BASE = '/api/figures/';  // the print page and the app read figures from the same place
+
+// A figure sized as a share of the text width, so it keeps its place and proportions on any screen: a phone, a
+// laptop or a large computer-based-test monitor. The height follows the picture's own shape.
+function figureImg(src, widthPct, alt, extraClass) {
+  const w = Math.max(10, Math.min(100, Number(widthPct) || 60));
+  return h('img', { class: 'fig ' + (extraClass || ''), src, alt: alt || 'Figure', loading: 'lazy', style: `--w:${w}` });
+}
+
+// A question printed as a picture (its text and diagram, as NTA papers print them): the picture alone, across the
+// full width of the page, the column or the test screen, so the question is not shown twice. The typed text stays
+// with the question for search and tagging, and is the picture's description for screen readers.
+function wholeQuestionImg(src, text) {
+  const words = String(text || '').replace(FIG_TOKEN, ' ').replace(/\s+/g, ' ').trim();
+  FIG_TOKEN.lastIndex = 0;
+  return figureImg(src, 100, words ? 'Question: ' + words.slice(0, 600) : 'The question as printed', 'whole-q');
 }
 
 // LaTeX typed or read without its $...$ (an option saved as \sqrt{2} or \frac{1}{\sqrt{2}}): KaTeX only renders
@@ -142,12 +256,58 @@ function wrapBareTex(str) {
   return out + gap;
 }
 
-// Text that may contain LaTeX between $...$
+// Text that may contain LaTeX between $...$, figures placed inside it with [[fig:ID|width]], and tables written as
+// lines between pipes ("| Set 1 | Set 2 |", one row a line; the first row is the heading, a |---| row is skipped).
+const TABLE_LINE = /^[ \t]*\|.*\|[ \t]*$/;
+function appendInline(el, str) {
+  if (!FIG_TOKEN.test(str)) {
+    FIG_TOKEN.lastIndex = 0;
+    if (str) el.append(document.createTextNode(str));
+    return;
+  }
+  FIG_TOKEN.lastIndex = 0;
+  let last = 0, m;
+  while ((m = FIG_TOKEN.exec(str))) {
+    if (m.index > last) el.append(document.createTextNode(str.slice(last, m.index)));
+    el.append(figureImg(FIGURE_BASE + m[1], m[2] || 50, 'Figure', 'inline-fig'));
+    last = m.index + m[0].length;
+  }
+  if (last < str.length) el.append(document.createTextNode(str.slice(last)));
+  FIG_TOKEN.lastIndex = 0;
+}
+function textTable(rows) {
+  const cells = (line) => line.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map((c) => c.trim());
+  const body = rows.map(cells).filter((r) => !r.every((c) => /^:?-{2,}:?$/.test(c) || c === ''));
+  const width = Math.max(...body.map((r) => r.length));
+  const cell = (tag, text) => { const c = h(tag, {}); appendInline(c, wrapBareTex(text)); return c; };
+  const row = (r, tag) => h('tr', {}, Array.from({ length: width }, (_, i) => cell(tag, r[i] || '')));
+  return h('table', { class: 'qtable' }, body.length > 1 ? h('thead', {}, row(body[0], 'th')) : null,
+    h('tbody', {}, body.slice(body.length > 1 ? 1 : 0).map((r) => row(r, 'td'))));
+}
 function mathText(text, tag = 'div', cls = '') {
   const el = h(tag, { class: ('math ' + cls).trim() });
-  el.textContent = wrapBareTex(String(text == null ? '' : text));
+  const raw = String(text == null ? '' : text);
+  const lines = raw.split('\n');
+  if (!lines.some((l) => TABLE_LINE.test(l))) {
+    appendInline(el, wrapBareTex(raw));
+  } else {
+    let buf = [], rows = [];
+    const flushText = () => { if (buf.length) appendInline(el, wrapBareTex(buf.join('\n'))); buf = []; };
+    const flushTable = () => { if (rows.length) el.append(textTable(rows)); rows = []; };
+    lines.forEach((line) => {
+      if (TABLE_LINE.test(line)) { flushText(); rows.push(line); } else { flushTable(); buf.push(line); }
+    });
+    flushText(); flushTable();
+  }
   typeset(el);
   return el;
+}
+
+// Assertion and reason, labelled, above the four options.
+function arNode(assertion, reason) {
+  return h('div', { class: 'ar' },
+    h('div', {}, h('strong', {}, 'Assertion (A): '), mathText(assertion, 'span')),
+    h('div', {}, h('strong', {}, 'Reason (R): '), mathText(reason, 'span')));
 }
 
 // KaTeX is loaded with defer, so it is ready by the load event: typeset everything that was waiting.
@@ -160,7 +320,12 @@ function fmtDate(ts) {
 }
 
 /* ---------- paper patterns: presets, subjects and sections on/off (the same rules as patterns.py) ---------- */
-const PATTERN_KEYS = ['name', 'qtype', 'count', 'marks', 'negative', 'partial', 'instructions', 'per_unit'];
+const PATTERN_KEYS = ['name', 'qtype', 'count', 'marks', 'negative', 'partial', 'instructions', 'per_unit', 'attempt'];
+// The marks a section is worth: marks times the questions a student answers (all, or "attempt any N").
+function sectionMarks(sec, n) {
+  const count = n === undefined ? sec.count * perUnit(sec) : n;
+  return sec.marks * (sec.attempt ? Math.min(count, sec.attempt) : count);
+}
 function perUnit(sec) { return sec.qtype === 'comprehension' ? Number(sec.per_unit) || 2 : 1; }
 
 // Share `total` questions among the sections that are on, in proportion to their usual sizes.
@@ -214,6 +379,7 @@ function resolvePattern(spec, subjectKey, preset, on) {
 }
 
 function marksLine(sec) {
+  if (sec.qtype === 'subjective') return `${sec.marks} mark${sec.marks === 1 ? '' : 's'} each` + (sec.attempt ? `, attempt any ${sec.attempt}` : '');
   const parts = [`+${sec.marks} for a correct answer`];
   if (sec.partial) parts.push('partial marks for partly correct answers');
   parts.push(sec.negative ? `\u2212${sec.negative} for a wrong answer` : 'no negative marking');
@@ -278,7 +444,7 @@ function paperOutline(paper) {
     const first = n + 1;
     n += sec.items.length;
     rows.push({ subject: sec.subject || '', name: sec.name, range: first === n ? String(n) : `${first} to ${n}`,
-      count: sec.items.length, marks: sec.items.length * sec.marks });
+      count: sec.items.length, marks: sectionMarks(sec, sec.items.length) });
   }
   return rows;
 }
@@ -306,4 +472,56 @@ function firstPageNode(tpl, paper, opts = {}) {
       h('tfoot', {}, h('tr', {}, multi ? h('td') : null, h('td', {}, 'Total'), h('td', {}, String(outline.reduce((s, r) => s + r.count, 0))),
         h('td', {}, String(paper.total_marks))))) : null,
     instr.length ? h('section', { class: 'fp-instr' }, h('h2', {}, 'General instructions'), h('ol', {}, instr.map((x) => h('li', {}, x)))) : null);
+}
+
+// Saved first pages (Dec 2026): a photo of the institute's own first page, with boxes filled from the exam.
+const FP_FIELDS = {
+  exam_name: 'Exam name', test_type: 'Type of test', date: 'Date', batch: 'Batch', duration: 'Duration',
+  max_marks: 'Maximum marks', subjects: 'Subjects', instructions: 'Instructions', institute: 'Institute name',
+};
+// Dec 17: pieces of a page designed from blank. These are the same on every paper, and a page can have many.
+const FP_EXTRA = { text: 'Text', logo: 'Logo', line: 'Line' };
+
+// What one box shows on a paper.
+function fpBoxValue(b, values, tpl) {
+  if (b.field === 'text') return b.text || '';
+  if (b.field === 'line') return '';
+  if (b.field === 'logo') return tpl && tpl.logo_url ? { logo: tpl.logo_url } : '';
+  const v = values[b.field];
+  return b.label && !Array.isArray(v) ? b.label + ' ' + (v || '') : v;
+}
+
+function firstPageValues(fp, paper, tpl) {
+  const exam = paper.exam || {};
+  return {
+    exam_name: paper.assembled ? paper.title : (exam.name || paper.title),
+    test_type: paper.test_type || exam.test_type || '',
+    date: longDate(paper.exam_date || exam.exam_date),
+    batch: paper.batch || '',
+    duration: paper.duration || exam.duration || (tpl && tpl.duration) || '',
+    max_marks: paper.total_marks != null ? String(paper.total_marks) : '',
+    subjects: paper.subject || '',
+    instructions: instructionItems(fp.instructions || ''),
+    institute: (tpl && tpl.institute_name) || '',
+  };
+}
+
+// One box's text. Sizes are points on an A4 page; 595.3 pt is the page width, so cqw keeps them true at any size.
+function fpBoxNode(b, value, extra) {
+  const style = `left:${b.x * 100}%;top:${b.y * 100}%;width:${b.w * 100}%;height:${b.h * 100}%;` +
+    `font-size:${(b.size / 595.3 * 100).toFixed(3)}cqw;text-align:${b.align};font-weight:${b.bold ? 700 : 400}`;
+  const content = Array.isArray(value)
+    ? h('ol', {}, value.map((x) => h('li', {}, x)))
+    : value && value.logo ? h('img', { src: value.logo, alt: 'Logo' })
+      : h('span', {}, value);
+  const kind = (Array.isArray(value) ? ' list' : '') + (b.field === 'text' ? ' text' : '') + (b.field === 'line' ? ' line' : '') +
+    (b.field === 'logo' ? ' logo' : '') + (b.border ? ' border' : '');
+  return h('div', Object.assign({ class: 'fp-box' + kind, style }, extra || {}), h('div', { class: 'fp-in' }, content));
+}
+
+function photoFirstPageNode(fp, paper, tpl) {
+  const values = firstPageValues(fp, paper, tpl);
+  return h('header', { class: 'fp-photo' },
+    h('img', { src: fp.image_url, alt: '' }),
+    fp.boxes.map((b) => fpBoxNode(b, fpBoxValue(b, values, tpl))));
 }

@@ -21,6 +21,31 @@ import tenancy
 
 SOURCE_DIR = os.path.join(db.BASE_DIR, "syllabus")
 LETTERS = {"M": "JEE_MAIN", "A": "JEE_ADV", "C": "MHT_CET", "N": "NEET"}
+# Board exams are Class XII. A Class XII topic is in the Maharashtra HSC board when MHT CET has it (MHT CET follows the
+# state board syllabus), and in CBSE when JEE Main or NEET has it (both follow the NCERT syllabus). Check against the
+# boards' current syllabus documents (see syllabus/SOURCES.md).
+BOARDS = {"HSC": {"MHT_CET"}, "CBSE": {"JEE_MAIN", "NEET"}}
+BOARD_RULE_VERSION = b"boards-1"
+# NEET papers and banks treat Biology as two subjects, Botany and Zoology (45 questions each since 2025). The master
+# list keeps one biology file; for NEET each of its topics belongs to one of the two, as below (the usual NCERT split).
+# A NEET topic keeps its biology key, so PYQ library questions still match it. MHT CET and the boards keep Biology.
+NEET_SPLIT = {
+    "botany": ["Living world and taxonomy", "Biological classification", "Plant kingdom",
+               "Morphology and anatomy of flowering plants", "Cell structure", "Cell cycle and cell division",
+               "Photosynthesis", "Respiration in plants", "Plant growth and development",
+               "Plant water relations and mineral nutrition", "Sexual reproduction in flowering plants",
+               "Principles of inheritance and variation", "Molecular basis of inheritance", "Microbes in human welfare",
+               "Enhancement of food production", "Organisms and populations", "Ecosystem", "Biodiversity and conservation"],
+    "zoology": ["Animal kingdom", "Structural organisation in animals", "Biomolecules", "Breathing and exchange of gases",
+                "Body fluids and circulation", "Excretion and osmoregulation", "Locomotion and movement",
+                "Neural control and coordination", "Chemical coordination and regulation", "Human nutrition",
+                "Human reproduction", "Reproductive health", "Evolution", "Human health and disease",
+                "Biotechnology principles and processes", "Biotechnology applications"],
+}
+SPLIT_NAMES = {"botany": "Botany", "zoology": "Zoology"}
+SPLIT_VERSION = b"neet-split-1"
+# Names an institute may have typed for a subject; used to adopt its own subject as a master one, and for the PYQ
+# library, whose questions are filed under physics, chemistry, mathematics or biology.
 SUBJECT_ALIASES = {"physics": "physics", "chemistry": "chemistry", "mathematics": "mathematics", "maths": "mathematics",
                    "math": "mathematics", "biology": "biology", "botany": "biology", "zoology": "biology"}
 UNSORTED = "Unsorted"
@@ -74,6 +99,8 @@ def _parse_file(path):
             exams = sorted({LETTERS[c] for c in letters if c in LETTERS})
             if not exams or any(c not in LETTERS for c in letters):
                 raise SyllabusError(f"{os.path.basename(path)} line {number}: exams are letters from MACN.")
+            if chapter["class"] == 12:
+                exams = sorted(set(exams) | {b for b, src in BOARDS.items() if src & set(exams)})
             official, _, extra = words.partition("+")
             split = lambda s: [w.strip() for w in s.split(";") if w.strip()]  # noqa: E731
             chapter["topics"].append({
@@ -88,7 +115,7 @@ def load(source_dir=None):
     """The master list: {"hash", "subjects": {key: {key, name, chapters}}, "topics": {key: topic}}. Cached."""
     source_dir = source_dir or SOURCE_DIR
     files = sorted(f for f in os.listdir(source_dir) if f.endswith(".txt"))
-    digest = hashlib.sha256()
+    digest = hashlib.sha256(BOARD_RULE_VERSION + SPLIT_VERSION + json.dumps(NEET_SPLIT, sort_keys=True).encode())
     for f in files:
         with open(os.path.join(source_dir, f), "rb") as fh:
             digest.update(f.encode() + b"\0" + fh.read())
@@ -110,21 +137,76 @@ def load(source_dir=None):
                 topics[t["key"]] = dict(t, subject=subject["key"], chapter=ch["name"], cls=ch["class"], pos=pos)
         subjects[subject["key"]] = dict(subject, chapters=chapters)
     master = {"hash": digest.hexdigest()[:16], "subjects": subjects, "topics": topics}
-    master["index"] = {s: _Index([t for t in topics.values() if t["subject"] == s]) for s in subjects}
+    master["views"] = _views(subjects, topics)
+    for key, name in SPLIT_NAMES.items():
+        if master["views"].get(key):
+            subjects[key] = {"key": key, "name": name, "chapters": _chapters(master["views"][key])}
+    master["index"] = {s: _Index(v) for s, v in master["views"].items()}
     _cache.clear()
     _cache[key] = master
     return master
+
+
+def _views(subjects, topics):
+    """Each subject's topics as institutes get them: {subject key: [topic]}. Biology topics in NEET are copied into
+    Botany and Zoology (same key, exams ["NEET"]); the biology topic keeps its other exams and goes when none is left."""
+    branch = {name.lower(): key for key, names in NEET_SPLIT.items() for name in names}
+    views = {s: [] for s in subjects}
+    views.update({k: [] for k in NEET_SPLIT})
+    for t in sorted(topics.values(), key=lambda x: x["pos"]):
+        if t["subject"] != "biology" or "NEET" not in t["exams"]:
+            views[t["subject"]].append(t)
+            continue
+        key = branch.get(t["name"].lower())
+        if key is None:
+            raise SyllabusError(f"Biology topic {t['name']} is in NEET but not in Botany or Zoology (NEET_SPLIT).")
+        views[key].append(dict(t, subject=key, exams=["NEET"]))
+        rest = [e for e in t["exams"] if e != "NEET"]
+        if rest:
+            views["biology"].append(dict(t, exams=rest))
+    unknown = {n for names in NEET_SPLIT.values() for n in names} - {t["name"] for t in topics.values() if t["subject"] == "biology"}
+    if unknown:
+        raise SyllabusError("NEET_SPLIT names topics the biology file does not have: " + ", ".join(sorted(unknown)))
+    return views
+
+
+def _chapters(view):
+    chapters = []
+    for t in view:
+        if not chapters or chapters[-1]["name"] != t["chapter"]:
+            chapters.append({"name": t["chapter"], "class": t["cls"], "topics": []})
+        chapters[-1]["topics"].append(t)
+    return chapters
+
+
+def topics_of(skey, master=None):
+    """The topics an institute's subject (master key) gets, in syllabus order."""
+    return (master or load())["views"].get(skey, [])
+
+
+def topic_in_exam(topic_exams, exam):
+    """Whether a topic (its list of exam codes) is part of one exam domain."""
+    return exam in (topic_exams.split(",") if isinstance(topic_exams, str) else topic_exams)
 
 
 def subjects_for(exams, master=None):
     """Master subject keys that have at least one topic in these exams."""
     master = master or load()
     exams = set(exams)
-    return sorted({t["subject"] for t in master["topics"].values() if exams & set(t["exams"])})
+    return sorted(s for s, view in master["views"].items() if any(exams & set(t["exams"]) for t in view))
 
 
 def master_subject(name):
+    """The PYQ library subject of a name (Botany and Zoology are filed under biology there)."""
     return SUBJECT_ALIASES.get(str(name or "").strip().lower())
+
+
+def institute_subject(name, master=None):
+    """The master subject an institute's own subject of this name is (Botany is botany here, not biology)."""
+    name = str(name or "").strip().lower()
+    master = master or load()
+    exact = next((k for k, s in master["subjects"].items() if s["name"].lower() == name), None)
+    return exact or master_subject(name)
 
 
 # ----------------------------------------------------------------------------------------------
@@ -174,8 +256,11 @@ def build(path=None, master=None):
 # Bringing an institute's topics in line with its exams
 # ----------------------------------------------------------------------------------------------
 
+SYNC_VERSION = "banks2"  # bump to make every institute sync again (banks1: banks per exam and subject; banks2: NEET Botany and Zoology)
+
+
 def signature(exams, master=None):
-    return (master or load())["hash"] + ":" + ",".join(sorted(exams))
+    return (master or load())["hash"] + ":" + ",".join(sorted(exams)) + ":" + SYNC_VERSION
 
 
 def sync_institute(conn, exams, master=None):
@@ -188,7 +273,7 @@ def sync_institute(conn, exams, master=None):
     wanted = set(subjects_for(exams, master))
     by_key = {r["master_key"]: r["id"] for r in conn.execute("SELECT id, master_key FROM subjects WHERE master_key IS NOT NULL")}
     for r in conn.execute("SELECT id, name FROM subjects WHERE master_key IS NULL").fetchall():
-        key = master_subject(r["name"])
+        key = institute_subject(r["name"], master)
         if key and key in master["subjects"] and key not in by_key:
             conn.execute("UPDATE subjects SET master_key = ? WHERE id = ?", (key, r["id"]))
             by_key[key] = r["id"]
@@ -206,7 +291,7 @@ def sync_institute(conn, exams, master=None):
             "SELECT id, master_key, name, chapter, exams, active, pos FROM topics WHERE subject_id = ? AND kind = 'master'", (sid,))}
         customs = {r["name"].lower(): r["id"] for r in conn.execute(
             "SELECT id, name FROM topics WHERE subject_id = ? AND kind = 'custom'", (sid,))}
-        for t in (x for x in master["topics"].values() if x["subject"] == skey):
+        for t in topics_of(skey, master):
             active = 1 if exams & set(t["exams"]) else 0
             fields = (t["name"], t["chapter"], ",".join(t["exams"]), active, t["pos"])
             row = existing.pop(t["key"], None)
@@ -230,8 +315,18 @@ def sync_institute(conn, exams, master=None):
                 changed += 1
     for r in conn.execute("SELECT id FROM subjects").fetchall():
         unsorted_topic(conn, r["id"])
+    import neetsplit  # NEET Biology became NEET Botany and NEET Zoology (Dec 2026); runs once
+    neetsplit.run(conn, exams, by_key, master)
+    # one question bank per subject of each exam (JEE Main Physics, NEET Biology, ...); existing banks are kept
+    banks = 0
+    for exam in sorted(exams):
+        for skey in subjects_for([exam], master):
+            sid = by_key.get(skey)
+            if sid and not conn.execute("SELECT 1 FROM workspaces WHERE exam = ? AND subject_id = ?", (exam, sid)).fetchone():
+                conn.execute("INSERT INTO workspaces (exam, subject_id) VALUES (?, ?)", (exam, sid))
+                banks += 1
     conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('syllabus', ?)", (signature(exams, master),))
-    return {"added": added, "adopted": adopted, "changed": changed}
+    return {"added": added, "adopted": adopted, "changed": changed, "banks": banks}
 
 
 def ensure_synced(conn, slug, exams, master=None):
@@ -329,6 +424,7 @@ class _Index:
 
 
 STRONG = 8.0  # a score at which a match is strong enough on its own
+ALSO_SHARE = 0.6  # another topic scoring at least this share of the best one is tagged as well
 SUGGEST_MIN = 3.0  # weaker keyword hits (one common word) are not offered as suggestions
 CLEAR = 0.6  # the winner's lead over the runner-up (as a share of its score) that counts as clear
 
@@ -351,7 +447,8 @@ def match(subject_key, text, allowed=None, master=None):
 
 def tag_questions(conn, subject_id, texts, use_ai=True):
     """Pick a topic for each text from the institute's active topics of this subject.
-    Returns [{"topic_id", "confidence", "how": "keywords" | "ai" | "unsorted", "suggestions": [topic ids]}].
+    Returns [{"topic_id", "confidence", "how": "keywords" | "ai" | "unsorted", "suggestions": [topic ids],
+    "also": [other topics the question clearly covers too, by keywords]}].
     Gemini is called once, text only, for the questions the keywords could not settle."""
     import ai  # noqa: WPS433 (kept local: the matcher works without the AI module's settings)
     master = load()
@@ -365,7 +462,12 @@ def tag_questions(conn, subject_id, texts, use_ai=True):
         m = match(subj["master_key"], text, set(by_key), master) if subj and subj["master_key"] else {"key": None, "confidence": 0, "candidates": []}
         suggestions = [by_key[k] for k, score in m["candidates"] if k in by_key and score >= SUGGEST_MIN][:3]
         if m["key"] in by_key and m["confidence"] >= AUTO_CONFIDENCE:
-            results.append({"topic_id": by_key[m["key"]], "confidence": m["confidence"], "how": "keywords", "suggestions": suggestions})
+            top = m["candidates"][0][1] if m["candidates"] else 0
+            # a question that joins topics (say rotation with friction) matches its other topics almost as strongly
+            also = [by_key[k] for k, score in m["candidates"][1:]
+                    if k in by_key and k != m["key"] and score >= max(SUGGEST_MIN, ALSO_SHARE * top)][:3]
+            results.append({"topic_id": by_key[m["key"]], "confidence": m["confidence"], "how": "keywords",
+                            "suggestions": suggestions, "also": also})
         else:
             results.append({"topic_id": unsorted, "confidence": m["confidence"], "how": "unsorted", "suggestions": suggestions})
     need = [i for i, r in enumerate(results) if r["how"] == "unsorted"]
@@ -381,3 +483,76 @@ def tag_questions(conn, subject_id, texts, use_ai=True):
             elif key in by_key:
                 results[i]["suggestions"] = [by_key[key]] + [s for s in results[i]["suggestions"] if s != by_key[key]][:2]
     return results
+
+
+def upload_topics(conn, banks, prompts, use_ai=True):
+    """Choose the closest real topic and other plausible topics within that same subject bank.
+    A prompt is (question text, printed topic hint). No evidence and no AI match means review, not a random tag.
+    """
+    import ai
+
+    labels, indexes = {}, []
+    master = load()
+    for bank in banks:
+        rows = list(bank_topics(conn, bank))
+        key = conn.execute("SELECT master_key FROM subjects WHERE id = ?", (bank["subject_id"],)).fetchone()[0]
+        standard = master["index"].get(key)
+        keys = {r["master_key"]: r["id"] for r in rows if r["kind"] == "master"}
+        # Add names of institute-authored topics, which are not indexed in the master syllabus.
+        local = _Index([{"key": r["id"], "name": r["name"], "keywords": [], "extra": []}
+                        for r in rows if r["kind"] != "master"])
+        indexes.append((standard, keys, local))
+        for r in rows:
+            labels[r["id"]] = (bank["id"], r["chapter"], r["name"], bank["subject_name"])
+
+    def match_upload(prompt):
+        question, hint = prompt
+        ranked = {}
+        for standard, keys, local in indexes:
+            for value, boost in ((question, 1), (hint, 2)):
+                if not value:
+                    continue
+                scores = local.scores(value)
+                if standard and keys:
+                    scores += [(score, keys[key]) for score, key in standard.scores(value, set(keys))]
+                for score, tid in scores:
+                    ranked[tid] = ranked.get(tid, 0) + score * boost
+        return sorted(ranked.items(), key=lambda p: (-p[1], p[0]))
+
+    ranked = [match_upload(p) for p in prompts]
+    need = [i for i, hits in enumerate(ranked) if not hits or hits[0][1] < STRONG]
+    picks = {}
+    if need and use_ai and ai.enabled() and labels:
+        listing = [{"id": tid, "chapter": f"{subject} / {chapter}", "name": name}
+                   for tid, (_, chapter, name, subject) in labels.items()]
+        try:
+            out = ai.pick_topics(", ".join(dict.fromkeys(b["subject_name"] for b in banks)), listing,
+                                 [("Topic in the source: " + prompts[i][1] + "\n" if prompts[i][1] else "")
+                                  + prompts[i][0] for i in need], closest=True)
+            picks = dict(zip(need, out))
+        except ai.AiError:
+            pass
+    results = []
+    for i, hits in enumerate(ranked):
+        key, confidence, extra = picks.get(i, (None, 0, []))
+        key = int(key) if str(key).isdigit() and int(key) in labels else None
+        main = key or (hits[0][0] if hits else None)
+        if main is None:
+            results.append({"topic_id": None, "ws_id": None, "how": "unsorted", "confidence": 0, "also": []})
+            continue
+        bank = labels[main][0]
+        top = hits[0][1] if hits else 0
+        other = [int(t) for t in extra if str(t).isdigit()] + [tid for tid, score in hits
+                if score >= max(SUGGEST_MIN, ALSO_SHARE * top)]
+        extras = list(dict.fromkeys(t for t in other if t != main and t in labels and labels[t][0] == bank))
+        results.append({"topic_id": main, "ws_id": bank, "how": "ai" if key else "keywords",
+                        "confidence": confidence if key else min(top / STRONG, 1), "also": extras})
+    return results
+
+
+def bank_topics(conn, bank):
+    """Active, selectable topics of this bank (without Unsorted)."""
+    for row in conn.execute("SELECT * FROM topics WHERE subject_id = ? AND active = 1 AND kind != 'unsorted' "
+                            "ORDER BY pos, name, id", (bank["subject_id"],)):
+        if not bank["exam"] or not row["exams"] or topic_in_exam(row["exams"].split(","), bank["exam"]):
+            yield row

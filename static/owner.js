@@ -28,7 +28,9 @@ function shell(...content) {
   return [
     h('div', { class: 'top' }, h('div', { class: 'top-in' },
       h('span', { class: 'brand' }, 'Qrafted'), h('span', { class: 'inst' }, 'Platform owner'),
-      ostate.owner ? h('span', { class: 'who' }, ostate.owner.name) : null,
+      // The first owner account is named "Platform owner" too; show the name only when it says something more.
+      ostate.owner && (ostate.owner.name || '').trim().toLowerCase() !== 'platform owner'
+        ? h('span', { class: 'who' }, ostate.owner.name) : null,
       ostate.owner ? h('button', { type: 'button', onclick: passwordDialog }, 'Change password') : null,
       ostate.owner ? h('button', { type: 'button', onclick: logout }, 'Sign out') : null)),
     h('main', {}, content),
@@ -102,6 +104,25 @@ function examBoxes(selected) {
   };
 }
 
+// The monthly test cap: finished tests each exam may have in a calendar month. Empty or 0 means no limit.
+function capInput(value) {
+  return h('input', { type: 'number', min: 0, max: 100000, step: 1, value: value == null ? '' : String(value), placeholder: 'No limit' });
+}
+const CAP_HINT = 'Finished tests each exam may have in a month. A test with several subject papers counts once. Empty or 0 means no limit.';
+
+function examName(code) {
+  const e = (ostate.exams || []).find((x) => x.code === code);
+  return e ? e.name : (code || 'No exam');
+}
+
+function testsSummary(tm) {
+  if (!tm) return '';
+  const used = Object.entries(tm.exams || {});
+  const cap = tm.cap ? ` of ${tm.cap}` : '';
+  if (!used.length) return tm.cap ? `None yet (limit ${tm.cap} per exam)` : 'None yet (no limit)';
+  return used.map(([e, n]) => `${examName(e)} ${n}${cap}`).join(', ') + (tm.cap ? '' : ' (no limit)');
+}
+
 function plusYear(iso) {
   const d = iso ? new Date(iso + 'T00:00:00') : new Date();
   d.setFullYear(d.getFullYear() + 1);
@@ -118,6 +139,7 @@ function addDialog() {
   const plan = h('input', { type: 'text', value: 'yearly' });
   const pkg = packagePicker('full', ostate.exams.map((e) => e.code));
   const exams = pkg.exams;
+  const cap = capInput(20);
   const adminUser = h('input', { type: 'text', value: 'admin', autocapitalize: 'none' });
   const adminPass = h('input', { type: 'text', autocomplete: 'off', placeholder: 'Leave empty to generate one' });
   const err = h('div', { class: 'error', role: 'alert' });
@@ -126,7 +148,8 @@ function addDialog() {
     err.textContent = '';
     try {
       const res = await api('POST', '/api/owner/institutes', { name: name.value, slug: slug.value, contact: contact.value,
-        valid_until: until.value, plan: plan.value, access: pkg.value(), exams: exams.value(), admin_username: adminUser.value, admin_password: adminPass.value });
+        valid_until: until.value, plan: plan.value, access: pkg.value(), exams: exams.value(), paper_cap: cap.value,
+        admin_username: adminUser.value, admin_password: adminPass.value });
       dlg.close();
       await load();
       openDialog('Institute created', h('div', {},
@@ -139,7 +162,7 @@ function addDialog() {
   } },
   h('div', { class: 'grid2' }, field('Institute name', name), field('Institute code', slug, 'Lower-case letters, digits and dashes. Also its subdomain.')),
   h('div', { class: 'grid2' }, field('Valid until (last paid day)', until), field('Billing', plan, 'For example yearly.')),
-  field('Package', pkg.pick), pkg.note, field('Exams', exams.el), field('Contact', contact),
+  field('Package', pkg.pick), pkg.note, field('Exams', exams.el), field('Tests a month per exam', cap, CAP_HINT), field('Contact', contact),
   h('div', { class: 'grid2' }, field('First admin username', adminUser), field('First admin password', adminPass)),
   err, h('button', { class: 'btn primary', type: 'submit' }, 'Create institute')));
   name.focus();
@@ -154,6 +177,7 @@ function licenceDialog(inst) {
   status.value = st.status;
   const num = (v) => h('input', { type: 'number', min: 0, max: 3650, value: String(v) });
   const grace = num(st.grace_full_days); const ro = num(st.read_only_days); const keep = num(st.retention_days);
+  const cap = capInput(st.paper_cap);
   const pkg = packagePicker(inst.licence.access, inst.licence.exams);
   const exams = pkg.exams;
   const err = h('div', { class: 'error', role: 'alert' });
@@ -167,18 +191,20 @@ function licenceDialog(inst) {
       err.textContent = '';
       try {
         await api('PUT', `/api/owner/institutes/${inst.slug}/licence`, { name: name.value, valid_until: until.value, plan: plan.value,
-          status: status.value, grace_full_days: grace.value, read_only_days: ro.value, retention_days: keep.value, access: pkg.value(), exams: exams.value() });
+          status: status.value, grace_full_days: grace.value, read_only_days: ro.value, retention_days: keep.value, access: pkg.value(), exams: exams.value(), paper_cap: cap.value });
         dlg.close(); toast('Licence saved.'); load();
       } catch (e) { err.textContent = e.message; }
     } },
     h('div', { class: 'grid2' }, field('Name', name), field('Billing', plan)),
     h('div', { class: 'grid2' }, field('Valid until (last paid day)', until), field('Status', status)),
     field('Package', pkg.pick), pkg.note, field('Exams', exams.el),
+    field('Tests a month per exam', cap, CAP_HINT + ' This month so far: ' + testsSummary(inst.tests_month) + '.'),
     h('div', { class: 'grid2' }, field('Full-access grace days after expiry', grace, 'Default 0.'),
       field('Read-only days after that', ro, 'Default 7.')),
     field('Keep data for (days after read-only ends)', keep, 'Default 90. Nothing is deleted automatically yet.'),
     err, h('div', { class: 'row' }, h('button', { class: 'btn primary', type: 'submit' }, 'Save licence'),
-      h('button', { class: 'btn', type: 'button', onclick: () => resetAdmin(inst) }, 'Reset an admin password'))),
+      h('button', { class: 'btn', type: 'button', onclick: () => resetAdmin(inst) }, 'Reset an admin password'),
+      h('button', { class: 'btn danger', type: 'button', style: 'margin-left:auto', onclick: () => { dlg.close(); cleanDialog(inst); } }, 'Clean for handover'))),
     h('h3', { style: 'margin-top:1.2rem' }, 'History'), history));
   async function extend(days) {
     try {
@@ -190,6 +216,47 @@ function licenceDialog(inst) {
     put(history, res.history.length ? h('ul', {}, res.history.map((x) =>
       h('li', {}, `${new Date(x.at * 1000).toLocaleString()}: ${x.action} by ${x.actor} ${JSON.stringify(x.detail)}`))) : 'No changes yet.');
   }).catch(() => put(history, ''));
+}
+
+// Clean for handover: everything made while trying Qrafted out goes; the admins and the set-up stay. It cannot be
+// undone, so it shows what would go and the last backup, and asks for the institute code typed again.
+async function cleanDialog(inst) {
+  let pre;
+  try { pre = await api('GET', `/api/owner/institutes/${inst.slug}/clean`); } catch (e) { toast(e.message, true); return; }
+  const c = pre.counts;
+  const b = ostate.backup && ostate.backup.last;
+  const when = b && b.finished_at ? new Date(b.finished_at * 1000).toLocaleString() : null;
+  const code = h('input', { type: 'text', autocomplete: 'off', autocapitalize: 'none', spellcheck: 'false', 'aria-label': 'Institute code' });
+  const err = h('div', { class: 'error', role: 'alert' });
+  const go = h('button', { class: 'btn danger', type: 'submit', disabled: true }, 'Remove everything listed');
+  code.addEventListener('input', () => { go.disabled = code.value.trim().toLowerCase() !== inst.slug; });
+  const row = (n, what) => h('li', {}, `${n} ${what}`);
+  const dlg = openDialog('Clean for handover: ' + inst.name, h('form', { onsubmit: async (ev) => {
+    ev.preventDefault();
+    err.textContent = '';
+    go.disabled = true;
+    try {
+      const res = await api('POST', `/api/owner/institutes/${inst.slug}/clean`, { confirm: code.value });
+      dlg.close();
+      toast(`${inst.name} is clean: ${res.removed.questions} questions and ${res.removed.papers} papers removed.`);
+      load();
+    } catch (e) { err.textContent = e.message; go.disabled = false; }
+  } },
+  h('p', {}, 'This removes everything made while trying Qrafted out. It cannot be undone.'),
+  h('div', { class: 'grid2' },
+    h('div', {}, h('strong', {}, 'Removed'), h('ul', { class: 'small' },
+      row(c.questions, 'questions, with their pictures'), row(c.uploads, 'uploads'), row(c.papers, 'papers, finalized ones too'),
+      row(c.exams, 'exams'), row(c.online_tests, 'online tests and their results'), row(c.students, 'students, and marks'),
+      row(c.teachers, 'teacher accounts'), h('li', {}, 'batches no bank belongs to, notifications, this month\u2019s test count'))),
+    h('div', {}, h('strong', {}, 'Kept'), h('ul', { class: 'small' },
+      h('li', {}, 'admin accounts and their passwords'), h('li', {}, 'banks, subjects and topics'),
+      h('li', {}, 'paper formats, first pages, logo'), h('li', {}, 'the licence')))),
+  h('p', { class: when ? 'banner' : 'banner warn' }, when
+    ? `Last backup: ${when}${b.ok ? '' : ' (it failed)'}. Take a fresh one on the server first: sudo systemctl start qrafted-backup.service`
+    : 'No backup has run yet. Take one on the server first: sudo systemctl start qrafted-backup.service'),
+  pre.unknown && pre.unknown.length ? h('p', { class: 'banner warn' }, 'This copy of Qrafted has tables cleaning does not know yet, so it will refuse. Update Qrafted first.') : null,
+  field(`Type the institute code (${inst.slug}) to confirm`, code), err, go));
+  code.focus();
 }
 
 function resetAdmin(inst) {
@@ -243,7 +310,7 @@ function viewList() {
     h('p', { class: 'muted' }, `${list.length} institutes: ${count('active')} active, ${count('read_only')} read-only, ${count('locked')} locked. `
       + `Today (IST) is ${ostate.today}. Usage is the last 30 days.`),
     list.length ? h('div', { class: 'card table-wrap', style: 'margin-top:1rem' }, h('table', {},
-      h('thead', {}, h('tr', {}, ['Institute', 'Code', 'Package', 'Valid until', 'State', 'Sign-ins', 'Questions added', 'Papers made', 'Papers final', ''].map((t) => h('th', {}, t)))),
+      h('thead', {}, h('tr', {}, ['Institute', 'Code', 'Package', 'Valid until', 'State', 'Sign-ins', 'Questions added', 'Papers made', 'Papers final', 'Tests this month', ''].map((t) => h('th', {}, t)))),
       h('tbody', {}, list.map((i) => h('tr', {},
         h('td', {}, h('strong', {}, i.name), i.contact ? h('div', { class: 'small muted' }, i.contact) : null),
         h('td', {}, h('code', {}, i.slug)),
@@ -254,6 +321,7 @@ function viewList() {
           i.licence.state === 'locked' ? h('div', { class: 'small muted' }, 'Keep data until ' + i.licence.delete_after) : null),
         h('td', {}, usage(i, 'logins')), h('td', {}, usage(i, 'questions_added')),
         h('td', {}, usage(i, 'papers_generated')), h('td', {}, usage(i, 'papers_finalized')),
+        h('td', { class: 'small' }, testsSummary(i.tests_month)),
         h('td', {}, h('button', { class: 'btn small', type: 'button', onclick: () => licenceDialog(i) }, 'Licence'))))))) :
       h('div', { class: 'card' }, h('p', {}, 'No institutes yet. Create the first one.')),
     libraryCard(ostate.library)));
@@ -341,6 +409,7 @@ function libAddDialog() {
   const shift = h('input', { type: 'text', placeholder: 'e.g. 27 Jan shift 1' });
   const ref = h('input', { type: 'text', placeholder: 'e.g. JEE Main 2025, 22 Jan, shift 1' });
   const pic = h('input', { type: 'file', accept: 'image/*' });
+  const whole = h('input', { type: 'checkbox' });
   const err = h('div', { class: 'error', role: 'alert' });
   const syncType = () => {
     const t = qtype.value;
@@ -359,13 +428,13 @@ function libAddDialog() {
     try {
       const body = { subject: subject.value, exams: exams.value().join(','), topic: topic.value, qtype: qtype.value,
         difficulty: Number(diff.value), text: text.value, answer: answer.value, solution: solution.value,
-        year: year.value, shift: shift.value, source_ref: ref.value };
+        year: year.value, shift: shift.value, source_ref: ref.value, figure_whole: whole.checked };
       if (!NO_OPTIONS.includes(qtype.value)) opt.forEach((o, i) => { body['opt_' + 'abcd'[i]] = o.value; });
       if (qtype.value === 'matrix') { body.left = splitLines(left.value); body.right = splitLines(right.value); }
-      if (pic.files[0]) body.figure_data = await readAsDataUrl(await shrinkPhoto(pic.files[0], 2000));
+      if (pic.files[0]) body.figure_data = await readAsDataUrl(await shrinkFigure(pic.files[0]));
       const res = await api('POST', '/api/owner/library/questions', body);
       toast(res.result === 'added' ? 'Added to the PYQ library.' : 'Already in the library: its exam list was widened.');
-      text.value = ''; answer.value = ''; solution.value = ''; opt.forEach((o) => { o.value = ''; }); pic.value = '';
+      text.value = ''; answer.value = ''; solution.value = ''; opt.forEach((o) => { o.value = ''; }); pic.value = ''; whole.checked = false;
       left.value = ''; right.value = '';
       text.focus();
       dlg.dataset.changed = '1';
@@ -380,7 +449,7 @@ function libAddDialog() {
   h('div', { class: 'grid2' }, field('Answer', answer), field('Year', year)), answerHint,
   field('Solution', solution),
   h('div', { class: 'grid2' }, field('Sitting', shift), field('Paper', ref)),
-  field('Diagram (optional)', pic),
+  field('Diagram (optional)', pic), h('label', { class: 'row', style: 'gap:.4rem' }, whole, 'This picture is the whole question as printed (show it alone, full width)'),
   err, addBtn));
   dlg.addEventListener('close', () => { if (dlg.dataset.changed) reloadLibrary(); });
 }
@@ -511,9 +580,10 @@ function libraryList(box) {
     const answer = NO_OPTIONS.includes(q.qtype) ? h('div', { class: 'small' }, 'Answer: ' + (q.answer || '(none)'))
       : h('ul', { class: 'opts' }, q.options.map((o, i) => h('li', { class: letters.has('ABCD'[i]) ? 'correct' : '' },
         h('span', { class: 'opt-key' }, 'ABCD'[i] + '.'), mathText(o, 'span'))));
-    const body = [q.passage_text ? h('div', { class: 'small muted' }, 'Paragraph: ' + q.passage_text.slice(0, 160) + (q.passage_text.length > 160 ? '…' : '')) : null,
+    const body = q.figure_url && q.figure_whole ? [wholeQuestionImg(q.figure_url, q.text)]
+      : [q.passage_text ? h('div', { class: 'small muted' }, 'Paragraph: ' + q.passage_text.slice(0, 160) + (q.passage_text.length > 160 ? '…' : '')) : null,
         mathText(q.text, 'div', 'q-text'), q.qtype === 'matrix' ? matrixNode(q.left, q.right) : null,
-        q.figure_url ? h('img', { class: 'fig', src: q.figure_url, alt: 'Figure for this question', loading: 'lazy' }) : null];
+        q.figure_url ? figureImg(q.figure_url, 60, 'Figure for this question') : null];
     return h('article', { class: 'q lib-q' }, pick, h('div', {},
       h('div', { class: 'q-meta' }, h('span', { class: 'chip' }, q.subject), h('span', { class: 'chip' }, q.topic),
         h('span', { class: 'chip' }, QTYPE[q.qtype] || q.qtype), h('span', { class: 'chip' }, LEVEL[q.difficulty]),

@@ -4,12 +4,15 @@
 // It never stores API responses: questions, papers, names and notes always come fresh from the server.
 const VERSION = '__SHELL_VERSION__';  // filled in by the server from the shell files' contents
 const CACHE = 'pd-shell-' + VERSION;
-const SHELL = ['/', '/app.js', '/common.js', '/style.css', '/icon.svg', '/mosaic.svg', '/manifest.webmanifest',
+const SHELL = ['/', '/app.js', '/cbt_admin.js', '/common.js', '/style.css', '/manifest.webmanifest',
   '/icons/icon-192.png', '/icons/icon-512.png', '/icons/maskable-512.png', '/icons/apple-touch-icon.png'];
 const SHELL_PATHS = new Set(SHELL);
+// The logo (/brand/logo.png) is not kept: each institute's admin can change it, so it always comes from the server.
 
 self.addEventListener('install', (event) => {
-  event.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL.map((u) => new Request(u, { cache: 'reload' })))).then(() => self.skipWaiting()));
+  // each file on its own: a missing one (a deleted icon) must never stop a new version from installing
+  event.waitUntil(caches.open(CACHE).then((c) => Promise.all(SHELL.map((u) => c.add(new Request(u, { cache: 'reload' })).catch(() => null))))
+    .then(() => self.skipWaiting()));
 });
 
 self.addEventListener('activate', (event) => {

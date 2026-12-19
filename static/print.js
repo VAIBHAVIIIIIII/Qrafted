@@ -3,12 +3,27 @@
   const root = document.getElementById('root');
   const params = new URLSearchParams(location.search);
   let paper, tpl, me;
+  if (params.get('firstpage')) {  // a test print of a saved first page, filled with sample details
+    try {
+      const [fp, t] = await Promise.all([api('GET', '/api/first-pages/' + encodeURIComponent(params.get('firstpage'))), api('GET', '/api/print/template')]);
+      document.title = 'Test print: ' + fp.name;
+      const sample = { title: 'Unit test 3', assembled: true, test_type: 'Weekly test', batch: 'Batch A', duration: '3 hours',
+        exam_date: new Date(Date.now() + 19800000).toISOString().slice(0, 10), total_marks: 300, subject: 'Physics, Chemistry, Mathematics' };
+      root.append(h('div', { class: 'toolbar' },
+        h('button', { type: 'button', onclick: async () => { await document.fonts.ready; window.print(); } }, 'Print or save as PDF'),
+        h('span', { class: 'hint' }, 'Sample details. Hold the print against your own first page to check the boxes line up.')),
+        h('div', { class: 'page' }, photoFirstPageNode(fp, sample, t)));
+    } catch (e) {
+      root.append(h('p', { style: 'padding:2rem;font-family:sans-serif' }, e.status === 401 ? 'Sign in to Qrafted first, then open this page again.' : e.message));
+    }
+    return;
+  }
   try {
     // ?exam=<id>: the admin's assembled exam paper (all subjects in order); ?paper=<id>: one subject's paper
     [paper, tpl, me] = await Promise.all([
       params.get('exam')
-        ? api('GET', '/api/admin/exams/' + encodeURIComponent(params.get('exam')) + '/paper')
-        : api('GET', '/api/papers/' + encodeURIComponent(params.get('paper') || '')),
+        ? api('GET', '/api/exams/' + encodeURIComponent(params.get('exam')) + '/paper')
+        : api('GET', '/api/papers/' + encodeURIComponent(params.get('paper') || '') + '?print=1'),
       api('GET', '/api/print/template'),
       api('GET', '/api/me')]);
   } catch (e) {
@@ -16,6 +31,10 @@
     return;
   }
   document.title = paper.title;
+  // saved first pages of the paper's exam (a photo with boxes); the exam's own choice is picked first
+  const domain = paper.exam_domain || '';
+  const fps = (await api('GET', '/api/first-pages?domain=' + encodeURIComponent(domain)).catch(() => ({ first_pages: [] }))).first_pages;
+  const chosen = paper.first_page_id || (paper.exam && paper.exam.first_page_id) || null;
   const keyParam = params.get('key');
   const state = {
     part: keyParam === 'only' ? 'key' : keyParam === '1' ? 'both' : 'paper',  // what to print
@@ -23,9 +42,11 @@
     layout: ['one', 'two'].includes(params.get('layout')) ? params.get('layout') : tpl.layout,
     firstPage: params.get('first') !== '0',
     ownPage: tpl.own_page,
+    fp: fps.some((f) => f.id === chosen) ? chosen : null,  // null: the simple first page
+    subjectPage: params.get('subjectpage') !== '0',
   };
   const page = h('div', { class: 'page' });
-  const isAdmin = me.user && me.user.role === 'admin';
+  const isAdmin = me.user && me.user.admin;
 
   const select = (value, options, onchange, label) => h('label', {}, label,
     h('select', { onchange: (e) => { onchange(e.target.value); draw(); } },
@@ -37,18 +58,26 @@
     select(state.part, [['paper', 'Question paper'], ['both', 'Paper and answer key'], ['key', 'Answer key only']], (v) => { state.part = v; }, 'Print '),
     select(state.layout, [['one', 'One column'], ['two', 'Two columns']], (v) => { state.layout = v; }, 'Layout '),
     check(state.firstPage, 'First page', (v) => { state.firstPage = v; }),
+    fps.length ? select(String(state.fp || ''), [['', 'Simple first page'], ...fps.map((f) => [String(f.id), f.name])],
+      (v) => { state.fp = v ? Number(v) : null; }, 'Which ') : null,
     check(state.ownPage, 'First page on its own sheet', (v) => { state.ownPage = v; }),
+    paper.sections.some((x) => x.subject) ? check(state.subjectPage, 'Each subject on a new page', (v) => { state.subjectPage = v; }) : null,
     check(state.solutions, 'Solutions in the key', (v) => { state.solutions = v; }),
     isAdmin ? h('a', { class: 'tool-link', href: '/#/admin/print', target: '_blank', rel: 'noopener' }, 'Edit the first page') : null,
     h('span', { class: 'hint' }, 'In the print dialog choose "Save as PDF" as the destination.'));
   root.append(toolbar, page);
 
   function questionNode(it, no) {
-    const body = h('div', { class: 'body' }, mathText(it.text, 'div', 'text'),
-      it.figure_url ? h('img', { class: 'fig', src: it.figure_url, alt: 'Figure for question ' + no }) : null);
+    const whole = it.figure_url && it.figure_whole;  // the question printed as a picture: it alone, full width
+    const body = whole ? h('div', { class: 'body' }, wholeQuestionImg(it.figure_url, it.text)) :
+      h('div', { class: 'body' }, mathText(it.text, 'div', 'text'),
+        it.qtype === 'assertion_reason' ? arNode(it.assertion, it.reason) : null,
+        it.figure_url ? figureImg(it.figure_url, it.figure_scale, 'Figure for question ' + no) : null);
     if (it.qtype === 'matrix') {
       body.append(matrixNode(it.left, it.right), h('div', { class: 'blank' }, 'Answer: ________________'));
-    } else if (it.qtype !== 'numerical') {
+    } else if (it.qtype === 'subjective') {
+      if (it.marks) body.append(h('div', { class: 'marks-note' }, `[${it.marks} marks]`));
+    } else if (!NO_OPTIONS.includes(it.qtype)) {
       // short options sit two to a row; long ones (or ones in a narrow column) one per row
       const long = it.options.some((o) => String(o).length > (state.layout === 'two' ? 18 : 34));
       body.append(h('ul', { class: 'opts' + (long ? ' long' : '') }, it.options.map((o, i) =>
@@ -61,14 +90,23 @@
 
   // The questions, in one or two columns. A .keep block never splits: a section's heading goes with its first
   // question, and a paragraph with its first question. A question, a matrix table and a figure never split either.
+  // An assembled exam prints each subject as its own block, and each subject after the first starts on a new page.
   function questionsNode(keyRows) {
-    const box = h('div', { class: 'qs layout-' + state.layout });
+    const all = h('div', { class: 'qs-all' });
+    let box = null;
+    const newBlock = (subjectName) => {
+      const block = h('div', { class: 'subject-block' + (state.subjectPage ? ' new-page' : '') },
+        subjectName ? h('h2', { class: 'subject-head' }, subjectName) : null);
+      box = h('div', { class: 'qs layout-' + state.layout });
+      block.append(box);
+      all.append(block);
+    };
     let n = 0, subject = null;
     for (const sec of paper.sections) {
       if (!sec.items.length) continue;
-      if (sec.subject && sec.subject !== subject) {  // an assembled exam: each subject opens with its own heading
-        subject = sec.subject;
-        box.append(h('h2', { class: 'subject-head' }, subject));
+      if (!box || (sec.subject && sec.subject !== subject)) {  // an assembled exam: each subject opens with its own heading
+        subject = sec.subject || null;
+        newBlock(subject);
       }
       const secNode = h('section', { class: 'sec' });
       let pending = h('div', { class: 'keep' },
@@ -98,7 +136,20 @@
       }
       box.append(secNode);
     }
-    return box;
+    return all;
+  }
+
+  // A formula wider than its column (a long reaction or fraction can't wrap) is shrunk to fit, never let out of
+  // the page. Pictures and tables are held to the column by the stylesheet.
+  function fitWide() {
+    page.querySelectorAll('.qs .katex').forEach((k) => {
+      k.style.fontSize = '';
+      const box = k.closest('li, td, .passage, .body');
+      if (!box) return;
+      const room = box.clientWidth - (k.closest('li') ? 34 : 0);
+      const wide = k.getBoundingClientRect().width;
+      if (room > 0 && wide > room) k.style.fontSize = Math.max(30, Math.floor((room / wide) * 100)) + '%';
+    });
   }
 
   function keyNode(keyRows, separate) {
@@ -127,7 +178,9 @@
     const keyRows = [];
     const questions = questionsNode(keyRows);  // also numbers the questions for the key
     if (state.part !== 'key') {
-      if (state.firstPage) page.append(firstPageNode(tpl, paper, { ownPage: state.ownPage }));
+      const fp = state.fp && fps.find((f) => f.id === state.fp);
+      if (state.firstPage && fp) page.append(photoFirstPageNode(fp, paper, tpl));
+      else if (state.firstPage) page.append(firstPageNode(tpl, paper, { ownPage: state.ownPage }));
       else {
         page.append(h('header', { class: 'paper-head' },
           h('h1', {}, paper.title),
@@ -139,6 +192,9 @@
       page.append(questions);
     }
     if (state.part !== 'paper') page.append(keyNode(keyRows, state.part === 'both'));
+    requestAnimationFrame(fitWide);
+    if (document.fonts) document.fonts.ready.then(fitWide);
   }
+  window.addEventListener('beforeprint', fitWide);
   draw();
 })();

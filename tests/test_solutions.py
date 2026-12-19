@@ -4,6 +4,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import sqlite3
 import sys
 import tempfile
@@ -155,10 +156,11 @@ class ParserTests(unittest.TestCase):
         self.assertEqual(len(qs), 2)
         self.assertIn(r"$\frac{g}{2}$", qs[0]["text"])
         self.assertEqual(qs[0]["options"], ["the incline is smooth", "the incline is rough", "the block is at rest", "none of these"])
-        self.assertEqual((qs[0]["answer"], len(qs[0]["images"]), qs[0]["solution_images"]), ("A", 1, []))
+        # a picture stays where it stood in the text, as a marker the import turns into a figure
+        self.assertEqual((qs[0]["answer"], qs[0]["text"].count("[[img:"), qs[0]["solution_images"]), ("A", 1, []))
         self.assertIn("x$^{2}$", qs[1]["text"])
-        self.assertEqual((qs[1]["answer"], qs[1]["answer_from"], qs[1]["solution"]), ("9", "key", "x$^{2}$ = 9."))
-        self.assertEqual(len(qs[1]["solution_images"]), 1)
+        self.assertEqual((qs[1]["answer"], qs[1]["answer_from"], qs[1]["solution"]), ("9", "key", "x$^{2}$ = 9.\n[[img:1:50]]"))
+        self.assertEqual(qs[1]["solution_images"], [])  # the picture is a marker in the solution text
 
     def test_not_a_docx(self):
         with self.assertRaises(parsers.DocxError):
@@ -211,20 +213,23 @@ class TypedImportTests(unittest.TestCase):
         info = imports.add_docx(self.conn, b, docx_samples.sample(png_bytes((5, 120, 5))))
         self.assertEqual((info["reader"], info["found"]), ("text", 2))
         items = imports.batch_detail(self.conn, b)["items"]
-        self.assertIsNotNone(items[0]["figure_id"])
-        self.assertIsNone(items[0]["solution_figure_id"])
-        self.assertIsNotNone(items[1]["solution_figure_id"])
+        # Word pictures stay in place: a figure inside the question text, and inside the solution
+        self.assertRegex(items[0]["text"], r"\[\[fig:\d+\|\d+\]\]")
+        self.assertNotIn("[[fig:", items[0]["solution"])
+        self.assertRegex(items[1]["solution"], r"\[\[fig:\d+\|\d+\]\]")
         path, mime = imports.chunk_path(b, 0)
         self.assertEqual(mime, imports.DOCX_MIME)
         for it in items:
             it["topic_id"] = self.topics[0]
         self.assertEqual([r["ok"] for r in imports.save_items(self.conn, b, items)], [True, True])
-        sol_fig = self.conn.execute("SELECT solution_figure_id FROM questions WHERE text LIKE 'Find the value%'").fetchone()[0]
-        self.assertEqual(sol_fig, items[1]["solution_figure_id"])
-        # the solution picture is in use, so the clean-up keeps it
+        solution = self.conn.execute("SELECT solution FROM questions WHERE text LIKE 'Find the value%'").fetchone()[0]
+        sol_fig = int(re.search(r"\[\[fig:(\d+)", solution).group(1))
+        q_fig = int(re.search(r"\[\[fig:(\d+)", items[0]["text"]).group(1))
+        # pictures placed in the text are in use, so the clean-up keeps them
         self.conn.execute("UPDATE figures SET created_at = 0")
         figures.purge_orphans(self.conn, min_age_days=0)
         self.assertIsNotNone(figures.figure_file(self.conn, sol_fig))
+        self.assertIsNotNone(figures.figure_file(self.conn, q_fig))
 
     def test_bad_docx_and_a_docx_without_questions(self):
         b = imports.new_batch(self.conn, self.ws, "docx", "x.docx")
@@ -264,7 +269,7 @@ class ScanImportTests(unittest.TestCase):
         ]
         self.calls = 0
 
-        def vision(subject, topics, mime, data):
+        def vision(subject, topics, mime, data, **kw):
             self.calls += 1
             return {"questions": ai.parse_extracted(json.dumps(pages[self.calls - 1])), "answer_key": pages[self.calls - 1]["answer_key"]}
         ai.extract_questions = vision
@@ -423,7 +428,7 @@ class SolutionHttpTests(ServerCase):
         info = seed("alpha", "AAA", self.days(200))
         a = self.client()
         a.login("alpha", "teacher")
-        status, res = a.json("POST", f"/api/ws/{info['ws']}/imports", {"kind": "docx", "name": "c.docx"})
+        status, res = a.json("POST", f"/api/ws/{info['ws']}/imports", {"kind": "docx", "name": "c.docx", "use_ai": False})  # read with code
         self.assertEqual(status, 200, res)
         bid = res["batch_id"]
         data = docx_samples.sample(png_bytes((5, 120, 5)))
@@ -443,6 +448,32 @@ class SolutionHttpTests(ServerCase):
         status, payload = b.request("GET", f"/api/imports/{bid}")
         self.assertNotIn(b"Find the value", payload)
 
+    def test_upload_sent_in_chunks_is_read(self):
+        """A phone streams a picked file with no Content-Length, and Caddy passes it on in chunks."""
+        import http.client
+        info = seed("alpha", "AAA", self.days(200))
+        a = self.client()
+        a.login("alpha", "teacher")
+        cookie = "; ".join(f"{k}={v}" for k, v in a.cookies.items())
+
+        def send(parts, extra=None):
+            bid = a.json("POST", f"/api/ws/{info['ws']}/imports", {"kind": "docx", "name": "c.docx", "use_ai": False})[1]["batch_id"]
+            conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=30)
+            conn.request("POST", f"/api/imports/{bid}/file", body=iter(parts), encode_chunked=True,
+                         headers=dict({"X-Qrafted": "1", "Cookie": cookie}, **(extra or {})))
+            res = conn.getresponse()
+            body = json.loads(res.read() or b"{}")
+            conn.close()
+            return res.status, body
+
+        data = docx_samples.sample(png_bytes((5, 120, 5)))
+        status, body = send([data[i:i + 700] for i in range(0, len(data), 700)])
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["reader"], "text")
+        # a file that really has nothing in it gets a message that says what to do
+        status, body = send([])
+        self.assertEqual(status, 400)
+        self.assertIn("Downloads", body["error"])
 
 if __name__ == "__main__":
     unittest.main()

@@ -43,6 +43,9 @@ apt-get update -q
 apt-get install -y -q python3 python3-cryptography python3-pil sqlite3 poppler-utils rsync curl gnupg debian-keyring debian-archive-keyring apt-transport-https
 # pypdf: splitting PDFs into page groups for Gemini (Ubuntu 24.04 packages it; 22.04 gets this exact, tested version from PyPI)
 apt-get install -y -q python3-pypdf 2>/dev/null || { apt-get install -y -q python3-pip && pip3 install -q pypdf==6.17.0 2>/dev/null || pip3 install -q --break-system-packages pypdf==6.17.0; }
+# LibreOffice without a desktop: Word files to PDF for Gemini, and MathType / ChemDraw drawings (EMF, WMF) to pictures
+apt-get install -y -q --no-install-recommends libreoffice-writer-nogui libreoffice-draw-nogui 2>/dev/null \
+  || apt-get install -y -q --no-install-recommends libreoffice-writer libreoffice-draw
 if ! command -v caddy >/dev/null; then
   # Caddy's official package repository (https://caddyserver.com/docs/install#debian-ubuntu-raspbian)
   curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/gpg.key' | gpg --dearmor --yes -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg
@@ -109,6 +112,8 @@ fi
 sed "s/__ACME_EMAIL__/$EMAIL/" /opt/qrafted/deploy/Caddyfile > /etc/caddy/Caddyfile
 install -d -o caddy -g caddy /var/log/caddy
 caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
+# validating as root creates the log file as root's: give the folder back to Caddy, which runs as its own user
+chown -R caddy:caddy /var/log/caddy
 systemctl enable caddy
 systemctl reload caddy || systemctl restart caddy
 

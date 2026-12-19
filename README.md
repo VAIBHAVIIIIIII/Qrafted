@@ -1,14 +1,4 @@
-<a href="https://github.com/VAIBHAVIIIIIII"><img src="sketch.svg" width="100%" alt="Qrafted — can we skip repeated questions? Back to Vaibhavi’s sketchbook"/></a>
-
-## Qrafted
-
-**What to explore first:** [Quick start](#run-it) · [Paper patterns](#paper-patterns) · [Generator rules](#the-rules-the-generator-follows) · [Deployment](#deploying)
-
-| Paper creation | Question curation | Institute operations |
-| --- | --- | --- |
-| Topic and difficulty-aware generation, no-repeat rules, exam patterns | Teacher-owned banks, shared PYQ library and reviewed AI ingestion | Separate institute data, roles, backups and export |
-
-To run the existing test suite: `python3 -m unittest discover tests`. Install `pypdf` and `pillow` to exercise optional PDF/image paths.
+# Qrafted
 
 A web app for a JEE coaching institute. Each subject teacher keeps a private question bank for their
 batch, picks topics and a paper format, and Qrafted builds a balanced paper that avoids repeating
@@ -49,8 +39,71 @@ else ever opens them:
     data/institutes/<code>/uploads/          its PDFs and photos waiting for review
 
 `QRAFTED_DATA` moves the whole `data/` folder. At sign-in the institute comes from the subdomain when
-`QRAFTED_DOMAIN` is set (`sunrise.example.com` is the institute `sunrise`), otherwise from the "Institute code"
-field. The session cookie names the institute, and every request opens only that institute's file.
+`QRAFTED_DOMAIN` is set (`sunrise.example.com` is the institute `sunrise`); without a subdomain it is
+`QRAFTED_INSTITUTE`, or the only institute on the server. Sign-in asks only for the username and password. The session
+cookie names the institute, and every request opens only that institute's file.
+
+**Logo.** The sign-in page and the top bar show `static/brand/logo.png` (put the institute's logo there), and fall back
+to the placeholder `static/brand/logo.svg`.
+
+## Exam domains, banks and permissions
+
+- **Exam domains:** JEE Main, JEE Advanced, MHT CET, NEET, HSC board (Maharashtra) and CBSE board. Each has its own
+  question bank per subject (JEE Main Physics, NEET Physics, ...), its own built-in paper pattern and its own batches.
+  Board topics are the Class XII topics of MHT CET (HSC) and of JEE Main or NEET (CBSE); check them against the boards.
+- **Head admin** (`role = admin`): everything, and makes the exam admins. **Exam admins** (`exam_admins`): everything in
+  their exams' banks, batches and exams, and give the permissions there. They see only their own exam's staff, never the
+  head admin's or other exam admins' accounts, and cannot change staff who also work in another exam's banks.
+- **Banks are made for you:** one per subject of every exam on the licence (JEE Main Physics, NEET Biology, ...).
+- **Permissions per bank** (`grants`), in any combination: add and delete questions, review new questions, review papers,
+  generate papers, print. Each person's screens show only what they may do.
+- **Question review.** Questions added by someone without the review permission wait as "pending" and stay out of papers
+  until a reviewer approves them, or returns them with a note (the adder fixes them and they wait again). Reviewers can
+  **star** a question: a starred question always counts as fresh, even after it was used.
+- **Paper review.** The paper maker sends a draft for review; a reviewer approves it (which finalizes it) or returns it
+  with a note. Nobody finalizes a paper they made themselves (admins excepted). Finalizing requires the requested
+  number of questions (or paragraphs) in each section and answers for every objective question. The draft lists blockers;
+  a deliberately shorter paper must be made with the shorter counts. Older drafts with custom counts may need to be remade.
+- **Final papers are fixed.** Approval preserves the institute's question text, figures, and answer key as issued, so
+  later edits to the bank only affect drafts and future papers. Existing finals are preserved as they appear when the app
+  is upgraded; versions already changed before the upgrade cannot be reconstructed. Licensed PYQ access is unchanged.
+- **Printing is never implied:** only admins and people given the print permission see print buttons or open the print
+  page, and they print finalized papers.
+- **Batches.** Question states are kept per batch (`question_usage`). A paper (and an exam) can be for several batches:
+  a question any of them has had counts as used, and finalizing counts it for each of them.
+- **Several topics.** A question can carry extra topics (`question_topics`): it shows and is drawn under each.
+- **Older databases** move over at start-up: each old workspace becomes a bank (its exam is set later under Admin,
+  Banks), its teacher keeps every permission on it, and its question states become its batch's.
+
+**Question types:** single correct (optionally marked numerical or factual/theory), multiple correct, integer type,
+numerical value, matrix match, assertion and reason (the four standard options are added), descriptive (theory, with
+optional marks), and paragraphs. **Bank filters:** topic, type and difficulty; under "Advanced filters"
+the state for chosen batches, source and PYQ year, starred, kind, figure, solution, how the topic and difficulty were
+tagged, times used, who added it and when, and questions with several topics.
+
+**Figures and chemistry.** A figure's width is a share of the text width, so it keeps its place and proportions on a
+phone, a laptop, a computer-based-test screen and paper. A figure can sit inside the text with `[[fig:<id>|<width %>]]`
+("Insert picture in the text" in the question form). Drawings are stored as lossless PNG, photos as JPEG. Word files
+keep each picture where it stands, with Word's width; EMF/WMF drawings (ChemDraw structures, equation objects) are
+converted with LibreOffice (`soffice` on the server; without it they are skipped and counted). Chemistry formulas use
+KaTeX's mhchem: `$\ce{H2SO4}$`, `$\ce{CH3-CH2-OH}$`.
+
+**Schedule.** Admin, Exams, "Upload schedule" takes a CSV with the columns name, date, batches, format, subjects and
+optionally duration (several batches or subjects separated by `|`); each row becomes an exam. Each paper maker's "Make a
+paper" then offers the exam papers they still have to make.
+
+**Printing an exam.** The Printing page lists the schedule's exams by date with each subject: a subject can be printed as
+soon as its reviewer finalizes it. When the last subject is finalized, the full paper (subjects in order, one answer key)
+goes to everyone with the print permission on the exam's banks by itself. Returning a section takes the exam back from
+printing. Reminders 7 days, 2 days and 1 day before go to
+whoever still has to make a section's paper, and to its paper reviewers when a draft waits for them; two days before,
+an exam whose sections are all in but that is not sent yet reminds its admins to send it.
+
+**Gemini key.** Put `GEMINI_API_KEY=...` in a `.env` file next to `server.py` (copy `.env.example`; `.env` is never
+committed), or in `/etc/qrafted/env` on the server. `GEMINI_MODEL` picks the model.
+
+**Measuring AI tagging.** `python3 tools/eval_tagging.py --file checked.csv [--models a,b] [--runs 2]` compares topic and
+difficulty tags with questions your teachers have checked, per model.
 
 **Roles.** The platform owner manages institutes and licences and sees licence and usage numbers only, never
 questions or papers. The institute admin manages teachers, workspaces and formats and sees finalized papers.
@@ -80,6 +133,13 @@ Asia/Kolkata):
 The owner extends a licence at `/owner` ("Extend 1 year" counts from `valid_until`, or from today when it has
 already run out) or edits any field. Every change is logged with who made it.
 
+**Monthly test limit.** "Tests a month per exam" on the licence caps how many finished tests each exam may have in a
+calendar month (IST). A test counts once, when its first paper is finalized: the subject papers of one scheduled test
+count as one, and a paper made without a test counts alone. Drafts never count. New institutes start at 20;
+institutes from before the limit have none until the owner sets one; empty or 0 means no limit. Past the limit,
+finalizing (or approving) a paper is refused with a message, and from 3 left a banner tells the institute. The owner
+list shows each institute's count for the month.
+
 **Moving the old single-institute data.** `python3 tools/migrate_to_institutes.py` copies `data/qrafted.db`
 (with SQLite's online backup), `data/figures/` and `data/uploads/` into the institute `demo` and gives it a one-year
 licence for all exams. Everyone then signs in with institute code `demo` and their old username and password.
@@ -97,14 +157,18 @@ The old files are left in place for you to move somewhere safe. Options: `--slug
   removed, its topics are kept for the questions already in them but can no longer be chosen.
 - **Custom topics.** The admin can add the institute's own topics (with an optional chapter) and remove them while
   they are empty. Syllabus topics cannot be renamed or removed.
-- **Unsorted.** Every subject has an Unsorted list for questions whose topic is not clear. They never go into a
-  paper. The Questions tab shows how many are waiting, offers up to three likely topics for each one, and has
-  "Sort automatically".
-- **How a topic is chosen** for a CSV row with no topic (or an unknown one), and for PDF or photo questions where
-  Gemini's suggestion is not on the list: keyword matching first. If it is not confident (below 0.8), Gemini gets
-  the question text (never pictures) and the fixed topic list, and its answer is accepted only if it is an id from
-  that list and it is confident. Otherwise the question goes to Unsorted. The bank shows "Topic: matched" or
-  "Topic: Gemini" on questions placed this way.
+- **Review questions.** Pending and returned questions, including old Unsorted questions, are kept out of View bank.
+  To approve an Unsorted question, choose a real topic first. Pending uploads can also be reopened from Review.
+- **Upload topics.** Use the closest related topic offered in the destination bank when the source topic is absent.
+  When several topics fit, one question carries all those tags in its subject bank. Use `|` between named topics
+  in a CSV. If the matcher has no related topic, leave it for review rather than choosing one at random.
+
+## Deleting many questions
+
+In "View bank", tick the questions to delete (Select all ticks every question the filters show, not only the
+loaded page; Select none clears) and press "Delete selected". The app says how many it will delete first. A
+question in a finalized paper stays (that paper is kept in the history). A question in a draft paper stays too,
+unless you tick "Also delete the draft papers", which deletes those drafts with it.
 
 ## PYQ library
 
@@ -137,12 +201,6 @@ The old files are left in place for you to move somewhere safe. Options: `--slug
   sure about are refused). Paragraphs are loaded from JSON (see the tool's help). A question already in the library
   is not added again; the new exam is added to its list. `--summary` prints the counts, which the owner panel also
   shows.
-- **A folder of past papers (platform owner).** `sudo -u qrafted python3 /opt/qrafted/tools/library_pdfs.py
-  /path/to/folder --exams JEE_MAIN [--dry-run]` reads every PDF in the folder, one after another, with the same reader
-  as the PDF upload. Subject, year, date and shift come from each file name (morning = shift 1, evening = shift 2; a
-  name with no subject is a full paper). Copies are skipped. `--dry-run` writes `qrafted_plan.csv` in the folder to
-  check first; an edited plan is used as it is. Papers already read are remembered, so it can be stopped and run
-  again. Questions it cannot finish are listed in `left_to_add.txt`.
 
 ## Paper patterns
 
@@ -188,6 +246,35 @@ Advanced patterns became this one; "JEE Advanced with paragraphs and matching" s
   `python3-cryptography`; without them push is off. The browser side of push (service worker, permission prompt)
   arrives with the PWA in phase 7. The server only sends to the browsers' push services (Google, Mozilla, Apple,
   Microsoft).
+
+## Online tests (CBT)
+
+A complete exam can be given as a timed online test that students take on a phone or computer.
+
+- **Students:** the admin adds them to a batch under *Students* by pasting lines of `roll, name` (an optional third
+  column is the password). Passwords are shown once, with a CSV to hand out; one can be reset any time.
+- **Making a test:** open a complete exam and press *Make an online test*: pick the batches, the start time and the
+  length. The paper is copied into the test then (copy it again from the test's page until it starts). Descriptive
+  questions are left out because they cannot be marked online.
+- **Taking it:** students open `/test` on the institute's address (for example `sunrise.qrafted.in/test`) and sign in
+  with roll number and password. The test opens at its start time; students can start until 15 minutes after.
+  Each student gets their own question order (sections stay in order, paragraph questions stay together), and each
+  picture loads only when its question is opened. The screen follows the NTA computer-based test: candidate name,
+  exam, subject and time left at the top; sections on a bar (point at one to see its counts); the palette with the
+  five NTA symbols, which can be hidden; Question Paper and Instructions; an on-screen keypad for numerical answers;
+  and the NTA buttons Save & Next, Clear, Save & Mark for Review, Mark for Review & Next, Back, Next and Submit, with
+  the exam summary table before the final submit. As in the real exam, an answer counts only once it is saved, and
+  moving away without saving leaves it out. Saved answers are kept on the device and on the server, so a dropped
+  connection loses nothing. The test submits itself when the time ends.
+- **Marking:** the answer key never leaves the server. Each answer is marked on submit with the exam's marking
+  (negative and partial marks, numerical ranges, matrix match) and the student sees the score at once; the rank and
+  the answer review open when the test closes.
+- **Results:** *Online tests* lists the tests. A test's page has the scores, rank list (CSV download), subjects,
+  topics weakest first, difficulty, accuracy for each question with the most common wrong answer, who did not
+  appear, and each student's own report. The institute admin sees every test; an exam admin sees the tests of
+  their exams.
+- **Load:** `python3 tools/cbt_load_test.py --students 1000` runs a practice test with 1000 simulated students on
+  a throwaway copy and prints how long each kind of request took.
 
 ## On a phone (the installable app)
 
@@ -280,9 +367,8 @@ Advanced patterns became this one; "JEE Advanced with paragraphs and matching" s
   block that is saved all together or not at all. Check the columns and the answer pairs there.
 - **Review.** Everything lands on a review screen first, with the source pages beside it. The teacher fixes
   anything, fills in missing answers, and saves the ones they trust. Nothing enters the bank without that.
-  A question is not pre-selected when the pages showed no answer, when no topic matched, or when it is
-  already in the bank. Gemini is told never to solve a question to fill in an answer, so a missing answer
-  stays empty for the teacher.
+  Existing questions are skipped automatically, including questions already added to the destination subject bank
+  since the upload started. Gemini is told never to solve a question, so a missing answer stays empty for the teacher.
 - **PYQ or your own.** Each upload is marked "my own questions" or "past-year paper (PYQ)" with an optional
   note such as "JEE Main 2023, 25 Jan, shift 1". The bank can be filtered by it.
 - **Unfinished uploads** stay on the Add screen for 30 days: reading can be resumed ("Read the rest") and
@@ -305,6 +391,19 @@ Limits to know about:
   seconds and retries up to 4 times. Switching to a paid key later needs no code change.
 - A request to Gemini can take up to two minutes. If you put a reverse proxy in front, raise its timeout.
 
+### Correcting a diagram on an uploaded PDF or photo
+
+In the upload review, choose **Fix diagram crop** (or **Crop diagram from source**) on a question. Trace only the
+diagram on the original page, then **Save diagram**. A passage has its own crop button. The paper will use typed
+text and the new image, not a screenshot of the whole question. The crop stays in staging until you save the
+question to the bank.
+
+For supported objective questions, optionally draw a **Question boundary** around the text, options and diagram,
+then choose **Re-read text and options without the diagram**. This sends only the bounded question with the lassoed
+region masked to Gemini, if configured. Compare the suggested transcription and choose whether to use it; the
+existing fields and answer key do not change automatically. Cropping needs Pillow, and PDF previews need Poppler
+(`pdftoppm`). Word and CSV uploads still use the existing image attachment controls.
+
 ## Figures
 
 A question can carry one picture: a diagram, graph or circuit. In the question form and on each review card there
@@ -315,6 +414,17 @@ lines come out very slightly softer than in a PNG. The picture shows on the ques
 the printed paper, and travels with the question into backups. A question Gemini flagged as needing a figure is
 not pre-selected on the review screen until a picture is attached. A teacher can open only their own
 workspace's figures; an admin can open figures that are on finalized papers.
+
+**A question printed as a picture.** Past papers from NTA print many questions as one picture holding the text and
+the diagram. When that picture is attached, tick "This picture is the whole question" under it: the question card,
+the draft paper and the printed paper then show only the picture, across the full width of the page, the column or
+the test screen, and not the typed text as well. The typed text stays with the question for search, topic tagging and
+duplicates, and is the picture's description for screen readers. Options and matrix columns show as before.
+`tools/load_pyq.py` ticks it by itself when a question has almost no words of its own as text and one wide picture
+(it says so in the review note). For questions already in a bank, `python3 tools/mark_whole_figures.py` lists the PYQs
+whose picture is as wide as the text, and `--apply` marks them (`--question <ids>` for chosen ones, `--undo` to show
+the text again; `--library --question <ids> --apply` in the shared PYQ library, whose loader also takes a
+`figure_whole` column).
 
 ## Where the questions live, and backups
 
@@ -400,8 +510,6 @@ dialog and pick "Save as PDF". Formulas, numbering and page breaks are handled b
     ai.py           Gemini calls: difficulty tagging, topic picking (text only), reading PDF pages and photos
     syllabus.py     the master syllabus: parsing, data/syllabus.db, syncing institutes, topic matching
     library.py      the shared PYQ library: read-only attach, pools and usage per workspace, loading
-    library_import.py  past-paper PDFs and export zips uploaded on the owner page into the PYQ library
-    pdfparts.py     reading a past-paper PDF: page texts, subjects, page cuts, diagrams by question number
     syllabus/       the master syllabus files and SOURCES.md
     exams.py        exam schedule, sections, submission, assembly, reminders
     printing.py     the first-page template and logo for printed papers
@@ -418,7 +526,7 @@ dialog and pick "Save as PDF". Formulas, numbering and page breaks are handled b
     static/         the screens (index.html, app.js, print.html, print.js, owner.html, owner.js, style.css),
                     the app files (manifest.webmanifest, sw.js, icons/)
     tools/          backup_export.py, import_questions.py, migrate_to_institutes.py, library_load.py,
-                    library_pdfs.py, send_reminders.py, vapid_keys.py, backup.py, restore.py, export_institute.py
+                    send_reminders.py, vapid_keys.py, backup.py, restore.py, export_institute.py
     deploy/         install.sh, Caddyfile, nginx.conf.example, systemd units, env.example
     docs/           PLAN.md (the build plan), DEPLOY.md, and one note per phase
     tests/          python3 -m unittest discover tests

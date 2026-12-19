@@ -26,6 +26,10 @@ visitor ──HTTPS──> Caddy :443 ──HTTP──> Qrafted 127.0.0.1:8000 �
   `sudo ufw allow OpenSSH && sudo ufw allow 80,443/tcp && sudo ufw enable`. The program itself listens only on
   127.0.0.1.
 
+**Domain on Cloudflare.** Add the two records in Cloudflare's DNS as **DNS only** (grey cloud), so Caddy can get its
+certificates itself. For one institute you can also use just one name, for example `papers.example.com` (an A record
+for it and for `*.papers.example.com`) and install with that name. You do not need R2 or any other Cloudflare product.
+
 ## 2. Install
 
 ```

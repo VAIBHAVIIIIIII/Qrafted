@@ -23,7 +23,7 @@ server {
     add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
     server_tokens off;
 
-    client_max_body_size 10m;
+    client_max_body_size 45m;  # PDFs and Word files up to 40 MB
 
     location /api/internal/ { return 404; }
 

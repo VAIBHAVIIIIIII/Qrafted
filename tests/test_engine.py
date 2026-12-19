@@ -50,6 +50,18 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(sorted(set(levels)), [1, 2, 3])
         self.assertEqual(len(ids(conn, p)), len(set(ids(conn, p))))
 
+    def test_question_without_answer_is_flagged_in_paper(self):
+        conn, ws, topics, tpl = make_world()
+        conn.execute("UPDATE questions SET answer = ''")  # answers are optional: every question here has none
+        engine.add_question(conn, ws, {"topic_id": topics[0], "qtype": "integer", "difficulty": "easy", "text": "No answer yet"})
+        self.assertEqual(conn.execute("SELECT answer FROM questions WHERE text = 'No answer yet'").fetchone()[0], "")
+        p = engine.generate_paper(conn, ws, tpl, topics, {}, "T", seed=3)
+        items = [it for s in engine.paper_detail(conn, p)["sections"] for it in s["items"]]
+        self.assertTrue(items and all(it["needs_answer"] for it in items))
+        conn.execute("UPDATE questions SET answer = '1'")
+        items = [it for s in engine.paper_detail(conn, p)["sections"] for it in s["items"]]
+        self.assertFalse(any(it["needs_answer"] for it in items))
+
     def test_same_seed_same_paper(self):
         conn, ws, topics, tpl = make_world()
         a = engine.generate_paper(conn, ws, tpl, topics, {}, "A", seed=99)
@@ -60,7 +72,7 @@ class EngineTests(unittest.TestCase):
         conn, ws, topics, tpl = make_world(n_per_topic=12)  # 12 MCQs per topic, ~7 per topic per paper
         p1 = engine.generate_paper(conn, ws, tpl, topics, {}, "P1", seed=1)
         engine.finalize_paper(conn, p1)
-        fresh_left = {t: conn.execute("SELECT COUNT(*) FROM questions WHERE topic_id=? AND qtype='mcq_single' AND status='fresh'", (t,)).fetchone()[0] for t in topics}
+        fresh_left = {t: conn.execute("SELECT COUNT(*) FROM (SELECT q.id, q.topic_id, q.qtype, q.passage_id, COALESCE(u.status, 'fresh') AS status, COALESCE(u.aside_count, 0) AS aside_count FROM questions q LEFT JOIN question_usage u ON u.question_id = q.id) AS qs WHERE topic_id=? AND qtype='mcq_single' AND status='fresh'", (t,)).fetchone()[0] for t in topics}
         p2 = engine.generate_paper(conn, ws, tpl, topics, {}, "P2", seed=2)
         rows = conn.execute("""SELECT i.topic_id, i.question_id, i.part FROM paper_items i JOIN questions q ON q.id=i.question_id
                                WHERE i.paper_id=? AND q.qtype='mcq_single'""", (p2,)).fetchall()
@@ -73,7 +85,7 @@ class EngineTests(unittest.TestCase):
             self.assertTrue(all(r["part"] == "next" for r in repeats))
         engine.finalize_paper(conn, p2)
         for t in topics:  # after finalizing, this paper's questions are the used ones in a restarted topic
-            used = conn.execute("SELECT COUNT(*) FROM questions WHERE topic_id=? AND qtype='mcq_single' AND status='used'", (t,)).fetchone()[0]
+            used = conn.execute("SELECT COUNT(*) FROM (SELECT q.id, q.topic_id, q.qtype, q.passage_id, COALESCE(u.status, 'fresh') AS status, COALESCE(u.aside_count, 0) AS aside_count FROM questions q LEFT JOIN question_usage u ON u.question_id = q.id) AS qs WHERE topic_id=? AND qtype='mcq_single' AND status='used'", (t,)).fetchone()[0]
             k2 = len([r for r in rows if r["topic_id"] == t])
             restarted = any(r["part"] == "next" for r in rows if r["topic_id"] == t)
             k1 = 12 - fresh_left[t]
@@ -82,7 +94,7 @@ class EngineTests(unittest.TestCase):
     def test_draft_does_not_use_up_questions(self):
         conn, ws, topics, tpl = make_world()
         engine.generate_paper(conn, ws, tpl, topics, {}, "D", seed=3)
-        self.assertEqual(conn.execute("SELECT COUNT(*) FROM questions WHERE status != 'fresh'").fetchone()[0], 0)
+        self.assertEqual(conn.execute("SELECT COUNT(*) FROM (SELECT q.id, q.topic_id, q.qtype, q.passage_id, COALESCE(u.status, 'fresh') AS status, COALESCE(u.aside_count, 0) AS aside_count FROM questions q LEFT JOIN question_usage u ON u.question_id = q.id) AS qs WHERE status != 'fresh'").fetchone()[0], 0)
 
     def test_replacement_rule_and_three_paper_return(self):
         conn, ws, topics, tpl = make_world(n_per_topic=60)  # plenty of room
@@ -92,17 +104,17 @@ class EngineTests(unittest.TestCase):
         res = engine.replace_item(conn, p1, item["id"])
         b = res["new_question_id"]
         self.assertNotEqual(a, b)
-        self.assertEqual(conn.execute("SELECT status FROM questions WHERE id=?", (a,)).fetchone()[0], "set_aside")
+        self.assertEqual(conn.execute("SELECT status FROM (SELECT q.id, q.topic_id, q.qtype, q.passage_id, COALESCE(u.status, 'fresh') AS status, COALESCE(u.aside_count, 0) AS aside_count FROM questions q LEFT JOIN question_usage u ON u.question_id = q.id) AS qs WHERE id=?", (a,)).fetchone()[0], "set_aside")
         self.assertNotIn(a, ids(conn, p1))
         engine.finalize_paper(conn, p1)
-        self.assertEqual(conn.execute("SELECT status, aside_count FROM questions WHERE id=?", (a,)).fetchone()[:], ("set_aside", 0))
+        self.assertEqual(conn.execute("SELECT status, aside_count FROM (SELECT q.id, q.topic_id, q.qtype, q.passage_id, COALESCE(u.status, 'fresh') AS status, COALESCE(u.aside_count, 0) AS aside_count FROM questions q LEFT JOIN question_usage u ON u.question_id = q.id) AS qs WHERE id=?", (a,)).fetchone()[:], ("set_aside", 0))
         for n in (1, 2, 3):  # papers 2, 3, 4: no replacement, A must stay out
             p = engine.generate_paper(conn, ws, tpl, topics, {}, f"P{n + 1}", seed=10 + n)
             self.assertNotIn(a, ids(conn, p))
             engine.finalize_paper(conn, p)
-        self.assertEqual(conn.execute("SELECT status FROM questions WHERE id=?", (a,)).fetchone()[0], "fresh")
+        self.assertEqual(conn.execute("SELECT status FROM (SELECT q.id, q.topic_id, q.qtype, q.passage_id, COALESCE(u.status, 'fresh') AS status, COALESCE(u.aside_count, 0) AS aside_count FROM questions q LEFT JOIN question_usage u ON u.question_id = q.id) AS qs WHERE id=?", (a,)).fetchone()[0], "fresh")
         # used-up questions can never come back as replacements
-        used_now = {r[0] for r in conn.execute("SELECT id FROM questions WHERE status='used'")}
+        used_now = {r[0] for r in conn.execute("SELECT id FROM (SELECT q.id, q.topic_id, q.qtype, q.passage_id, COALESCE(u.status, 'fresh') AS status, COALESCE(u.aside_count, 0) AS aside_count FROM questions q LEFT JOIN question_usage u ON u.question_id = q.id) AS qs WHERE status='used'")}
         p5 = engine.generate_paper(conn, ws, tpl, topics, {}, "P5", seed=44)
         for it in conn.execute("SELECT * FROM paper_items WHERE paper_id=? AND section_idx=0 LIMIT 5", (p5,)).fetchall():
             new = engine.replace_item(conn, p5, it["id"])["new_question_id"]
@@ -144,6 +156,36 @@ class EngineTests(unittest.TestCase):
         d = engine.paper_detail(conn, p)
         self.assertTrue(d["notes"])
         self.assertEqual(len(d["sections"][0]["items"]), 6)
+
+    def test_short_draft_stays_unfinalized(self):
+        conn, ws, topics, tpl = make_world(n_per_topic=2)
+        p = engine.generate_paper(conn, ws, tpl, topics, {"0": 7, "1": 0}, "Short", seed=1)
+        self.assertRegex(engine.paper_detail(conn, p)["finalization_issues"][0], r"6 of 7 questions")
+        with self.assertRaisesRegex(engine.EngineError, r"6 of 7 questions"):
+            engine.finalize_paper(conn, p)
+        self.assertEqual(conn.execute("SELECT status FROM papers WHERE id=?", (p,)).fetchone()[0], "draft")
+        self.assertEqual(conn.execute("SELECT COUNT(*) FROM question_usage").fetchone()[0], 0)
+
+    def test_answer_keys_can_be_fixed_before_approval(self):
+        conn, ws, topics, tpl = make_world()
+        p = engine.generate_paper(conn, ws, tpl, topics, {"0": 1, "1": 0}, "Custom", seed=1)
+        qid = ids(conn, p)[0]
+        conn.execute("UPDATE questions SET answer=' ' WHERE id=?", (qid,))
+        self.assertEqual(len(engine.paper_detail(conn, p)["finalization_issues"]), 1)
+        with self.assertRaisesRegex(engine.EngineError, "Missing answer keys"):
+            engine.finalize_paper(conn, p)
+        conn.execute("UPDATE questions SET answer='A' WHERE id=?", (qid,))
+        self.assertEqual(engine.paper_detail(conn, p)["finalization_issues"], [])
+        engine.finalize_paper(conn, p)
+        self.assertEqual(conn.execute("SELECT status FROM papers WHERE id=?", (p,)).fetchone()[0], "final")
+
+    def test_readiness_counts_paragraphs_and_allows_blank_model_answers(self):
+        sections = [{"name": "Passages", "qtype": "comprehension", "count": 5, "expected_units": 1,
+                     "items": [{"passage_id": -7, "qtype": "subjective", "answer": ""},
+                               {"passage_id": -7, "qtype": "integer", "answer": "0"}]}]
+        self.assertEqual(engine.paper_readiness_issues(sections), [])
+        sections[0]["expected_units"] = 2
+        self.assertRegex(engine.paper_readiness_issues(sections)[0], r"1 of 2 paragraphs")
 
 
 if __name__ == "__main__":

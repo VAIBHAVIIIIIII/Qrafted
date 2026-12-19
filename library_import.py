@@ -12,6 +12,7 @@ import json
 import os
 import re
 import shutil
+import sys
 import tempfile
 import threading
 import time
@@ -25,7 +26,8 @@ import library
 import syllabus
 import tenancy
 
-import pdfparts
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "tools"))
+import load_pyq  # noqa: E402  (the command-line loader: splitting by subject, diagrams by question number)
 
 INLINE = re.compile(r"\[\[fig:(\d+)(?:\|\d{1,3})?\]\]")
 _lock = threading.Lock()
@@ -225,9 +227,9 @@ def read_pdf_into_library(pdf, opts, job, log, extract=None):
     """Split the paper by subject, have Gemini read each part, attach the diagrams and load what is complete."""
     extract = extract or _extract
     exams = list(opts["exams"])
-    texts = pdfparts.page_texts(pdf)
+    texts = load_pyq.page_texts(pdf)
     subject = syllabus.master_subject(opts.get("subject"))
-    parts = [(subject, 1, len(texts), {})] if subject else pdfparts.auto_split(texts)
+    parts = [(subject, 1, len(texts), {})] if subject else load_pyq.auto_split(texts)
     if not subject and len({p[0] for p in parts}) != len(parts):
         raise library.LibraryError("Two parts of the paper looked like the same subject. Upload one subject at a time.")
     log("Parts: " + ", ".join(f"{s} pages {a}-{b}" for s, a, b, _ in parts))
@@ -235,7 +237,7 @@ def read_pdf_into_library(pdf, opts, job, log, extract=None):
     lconn = library.open_rw()
     try:
         for sub, a, b, _ in parts:
-            part = pdfparts.cut(pdf, a, b)
+            part = load_pyq.cut(pdf, a, b)
             topics = [t for k, t in sorted(master["topics"].items(), key=lambda kv: kv[1]["pos"])
                       if t["subject"] == sub and set(t["exams"]) & set(exams)]
             by_name = {t["name"].lower(): t["key"] for t in topics}
@@ -251,7 +253,7 @@ def read_pdf_into_library(pdf, opts, job, log, extract=None):
                     r["_chunk"] = i
                 rows += found
                 log(f"{sub} part {i + 1}/{len(chunks)}: {len(found)} questions")
-            pics, words = pdfparts.diagrams_by_question(part)
+            pics, words = load_pyq.diagrams_by_question(part)
             _load_rows(lconn, sub, rows, key, pics, words, by_name, exams, opts, job, log)
     finally:
         lconn.close()
@@ -264,12 +266,13 @@ def _load_rows(lconn, sub, rows, key, pics, words, by_name, exams, opts, job, lo
         def figure_for(number, needs):
             found = pics.get(number) or []
             if not needs or not found:
-                return ""
+                return "", False
+            whole = False  # a plain import: the picture is the question's diagram
             data = max(found, key=lambda p: len(p[0]))[0]  # the library keeps one picture: the largest
             name = f"{len(os.listdir(figs))}.img"
             with open(os.path.join(figs, name), "wb") as fh:
                 fh.write(data)
-            return name
+            return name, whole
 
         def entry_of(r):
             number = str(r.get("number") or "").strip().lstrip("Qq.").strip()
@@ -284,12 +287,12 @@ def _load_rows(lconn, sub, rows, key, pics, words, by_name, exams, opts, job, lo
                     multi = imports._clean_answer(str(k["answer"]), "mcq_multi")
                     if multi:
                         qtype, answer = "mcq_multi", multi
-            fig = figure_for(number, r.get("has_figure"))
+            fig, whole = figure_for(number, r.get("has_figure"))
             e = {"qtype": qtype, "text": r.get("text") or "", "options": r.get("options") or ["", "", "", ""],
                  "left": left, "right": right, "answer": answer,
                  "solution": r.get("solution") or (k or {}).get("solution") or "",
                  "difficulty": engine.DIFFICULTY_ALIASES.get(str(r.get("difficulty") or "").lower()) or 2,
-                 "topic": by_name.get(str(r.get("topic") or "").lower(), ""), "figure": fig}
+                 "topic": by_name.get(str(r.get("topic") or "").lower(), ""), "figure": fig, "figure_whole": whole}
             missing = ("no answer" if not answer else
                        "its diagram was not found in the paper" if r.get("has_figure") and not fig else "")
             return number, e, missing

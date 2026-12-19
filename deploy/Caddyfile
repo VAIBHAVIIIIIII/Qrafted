@@ -21,8 +21,9 @@ https:// {
 	@internal path /api/internal/*
 	respond @internal 404
 
+	# PDFs and Word files up to 40 MB (imports.py)
 	request_body {
-		max_size 10MB
+		max_size 45MB
 	}
 	encode zstd gzip
 

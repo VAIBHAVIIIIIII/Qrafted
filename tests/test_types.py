@@ -88,7 +88,7 @@ class ParagraphTests(unittest.TestCase):
     def test_create_rejects_bad_input_atomically(self):
         conn, ws, topics, _ = make_world(n_per_topic=1)
         bad = paragraph(topics[0], "bad")
-        bad["questions"][2]["answer"] = ""  # third question has no answer
+        bad["questions"][2]["answer"] = "AB"  # third question: two answers for a single-correct question
         before = conn.execute("SELECT COUNT(*) FROM passages").fetchone()[0], conn.execute("SELECT COUNT(*) FROM questions").fetchone()[0]
         with self.assertRaises(engine.EngineError) as cm:
             engine.create_passage(conn, ws, bad)
@@ -121,9 +121,9 @@ class ParagraphTests(unittest.TestCase):
     def test_draft_uses_nothing_and_finalize_uses_the_whole_paragraph(self):
         conn, ws, topics, _ = self.world()
         p = engine.generate_paper(conn, ws, self.tpl, topics, {}, "P", seed=5)
-        self.assertEqual(conn.execute("SELECT COUNT(*) FROM questions WHERE status != 'fresh'").fetchone()[0], 0)
+        self.assertEqual(conn.execute("SELECT COUNT(*) FROM (SELECT q.id, q.topic_id, q.qtype, q.passage_id, COALESCE(u.status, 'fresh') AS status FROM questions q LEFT JOIN question_usage u ON u.question_id = q.id) AS qs WHERE status != 'fresh'").fetchone()[0], 0)
         engine.finalize_paper(conn, p)
-        used = {r[0]: r[1] for r in conn.execute("SELECT passage_id, COUNT(*) FROM questions WHERE status='used' AND passage_id IS NOT NULL GROUP BY passage_id")}
+        used = {r[0]: r[1] for r in conn.execute("SELECT passage_id, COUNT(*) FROM (SELECT q.id, q.topic_id, q.qtype, q.passage_id, COALESCE(u.status, 'fresh') AS status FROM questions q LEFT JOIN question_usage u ON u.question_id = q.id) AS qs WHERE status='used' AND passage_id IS NOT NULL GROUP BY passage_id")}
         self.assertEqual(len(used), 2)
         self.assertTrue(all(n == 3 for n in used.values()))
         stats = {t["topic_id"]: t["types"].get("comprehension") for t in engine.bank_stats(conn, ws)}
@@ -134,7 +134,7 @@ class ParagraphTests(unittest.TestCase):
         conn, ws, topics, _ = self.world(per_topic=3)  # three paragraphs in the topic
         t = [topics[0]]
         tpl = spec_with(conn, "Two paragraphs", [{"name": "S", "qtype": "comprehension", "count": 2, "marks": 3, "negative": 0, "partial": False}])
-        singles = lambda: conn.execute("SELECT status, COUNT(*) FROM questions WHERE passage_id IS NULL GROUP BY status").fetchall()
+        singles = lambda: conn.execute("SELECT status, COUNT(*) FROM (SELECT q.id, q.topic_id, q.qtype, q.passage_id, COALESCE(u.status, 'fresh') AS status FROM questions q LEFT JOIN question_usage u ON u.question_id = q.id) AS qs WHERE passage_id IS NULL GROUP BY status").fetchall()
         before = singles()
         first = engine.generate_paper(conn, ws, tpl, t, {}, "A", seed=1)
         first_pids = {i["passage_id"] for i in engine.paper_detail(conn, first)["sections"][0]["items"]}
@@ -145,7 +145,7 @@ class ParagraphTests(unittest.TestCase):
         self.assertEqual(len({i["passage_id"] for i in items} & first_pids), 1)  # exactly one repeat, and only because it had to be
         engine.finalize_paper(conn, second)
         self.assertEqual(before, singles())  # single questions were not touched by the paragraph cycle
-        used = {r[0] for r in conn.execute("SELECT passage_id FROM questions WHERE status='used' AND passage_id IS NOT NULL")}
+        used = {r[0] for r in conn.execute("SELECT passage_id FROM (SELECT q.id, q.topic_id, q.qtype, q.passage_id, COALESCE(u.status, 'fresh') AS status FROM questions q LEFT JOIN question_usage u ON u.question_id = q.id) AS qs WHERE status='used' AND passage_id IS NOT NULL")}
         self.assertEqual(used, {i["passage_id"] for i in items})  # after the restart only this paper's paragraphs are used
 
     def test_replace_swaps_the_whole_paragraph(self):
@@ -162,7 +162,7 @@ class ParagraphTests(unittest.TestCase):
         self.assertIn(keep_pid, pids)
         self.assertEqual(len(set(pids)), 2)
         self.assertEqual(sorted(r[0] for r in conn.execute("SELECT pos FROM paper_items WHERE paper_id=?", (p,))), list(range(6)))
-        self.assertEqual(conn.execute("SELECT COUNT(*) FROM questions WHERE passage_id=? AND status='set_aside'", (old_pid,)).fetchone()[0], 3)
+        self.assertEqual(conn.execute("SELECT COUNT(*) FROM (SELECT q.id, q.topic_id, q.qtype, q.passage_id, COALESCE(u.status, 'fresh') AS status FROM questions q LEFT JOIN question_usage u ON u.question_id = q.id) AS qs WHERE passage_id=? AND status='set_aside'", (old_pid,)).fetchone()[0], 3)
         self.assertIsNotNone(res["new_question_id"])
         # the rejected paragraph never comes back into this paper
         for _ in range(3):
@@ -180,7 +180,7 @@ class ParagraphTests(unittest.TestCase):
         gone = sec["items"][0]["passage_id"]
         engine.replace_item(conn, p1, sec["items"][0]["item_id"])
         engine.finalize_paper(conn, p1)
-        states = lambda: {r[0] for r in conn.execute("SELECT status FROM questions WHERE passage_id = ?", (gone,))}
+        states = lambda: {r[0] for r in conn.execute("SELECT status FROM (SELECT q.id, q.topic_id, q.qtype, q.passage_id, COALESCE(u.status, 'fresh') AS status FROM questions q LEFT JOIN question_usage u ON u.question_id = q.id) AS qs WHERE passage_id = ?", (gone,))}
         self.assertEqual(states(), {"set_aside"})
         for n in range(3):
             p = engine.generate_paper(conn, ws, one, [topics[0]], {}, f"P{n + 2}", seed=20 + n)
@@ -254,7 +254,7 @@ class ReviewTests(unittest.TestCase):
              "difficulty": "hard", "passage": passage, "passage_key": "P1", "left": [], "right": []},
         ]
         real = imports.ai.extract_questions
-        imports.ai.extract_questions = lambda subject, topics_, mime, data: rows
+        imports.ai.extract_questions = lambda subject, topics_, mime, data, **kw: rows
         try:
             b = imports.new_batch(conn, ws, "photos", "adv", "pyq", "JEE Advanced 2016")
             imports.add_image(conn, b, b"\x89PNG\r\n\x1a\n" + b"\0" * 32)

@@ -22,6 +22,12 @@ DEFAULTS = {
     "owner_login_ip": (10, 900),  # the owner panel's sign-in
     "upload_ip": (60, 60),       # uploads and AI calls
     "api_ip": (600, 60),         # every API request
+    # online tests: a whole school can sit a test behind one address, so students are limited one by one
+    "student_ip": (30000, 60),          # every student request from one address
+    "student_login_ip": (3000, 300),    # student sign-ins from one address in 5 minutes (1000 students and retries)
+    "student_login_user": (10, 900),    # sign-in attempts for one roll number in 15 minutes
+    "student": (300, 60),               # requests from one signed-in student
+    "cbt_fig_ip": (60000, 60),          # test pictures from one address
 }
 MAX_KEYS = 50_000  # memory bound: the oldest keys go first
 SLOW_SECONDS = 3  # the wait added to each sign-in for a username that has had too many wrong passwords
