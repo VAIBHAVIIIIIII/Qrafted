@@ -899,7 +899,9 @@ def extract_chunk(conn, batch_id, index):
         conn.execute("INSERT INTO staged_questions (batch_id, chunk, data) VALUES (?, ?, ?)",
                      (batch_id, index, json.dumps(item)))
     done.append(index)
-    entries = json.loads(batch["answer_key"] or "[]") + [e for e in key_entries if isinstance(e, dict)]
+    # each entry keeps where it was read (this part, its place on it), so numbering that starts again can be told apart
+    entries = json.loads(batch["answer_key"] or "[]") + [dict(e, chunk=index, pos=i, source="pdf")
+                                                         for i, e in enumerate(key_entries) if isinstance(e, dict)]
     report["diagrams"] = diagrams
     conn.execute("UPDATE import_batches SET done_chunks = ?, answer_key = ?, report = ? WHERE id = ?",
                  (json.dumps(sorted(set(done))), json.dumps(entries[-2000:]), json.dumps(report), batch_id))
@@ -930,41 +932,187 @@ def _carry_levels(conn, batch_id):
             conn.execute("UPDATE staged_questions SET data = ? WHERE id = ?", (json.dumps(it), r["id"]))
 
 
+def _norm_section(text):
+    """A section heading reduced to what tells it apart: "Level - II" and "LEVEL 2" are the same."""
+    t = re.sub(r"[^a-z0-9 ]", " ", str(text or "").lower())
+    roman = {"i": "1", "ii": "2", "iii": "3", "iv": "4", "v": "5", "vi": "6", "vii": "7", "viii": "8", "ix": "9", "x": "10"}
+    return " ".join(roman.get(w, w) for w in t.split())
+
+
+def _restarts(rows, number):
+    """Give each row (in reading order) a section index: a question number not above the one before starts a new
+    section, as books number each exercise or level from 1 again. Returns [(index, row)]."""
+    out, section, last = [], 0, None
+    for row in rows:
+        try:
+            n = float(number(row))
+        except (TypeError, ValueError):
+            out.append((section, row))
+            continue
+        if last is not None and n <= last:
+            section += 1
+        last = n
+        out.append((section, row))
+    return out
+
+
 def apply_answer_key(conn, batch_id):
-    """Fill empty answers and solutions of waiting questions from the answer-key entries Gemini found on any page
-    of the upload, matched by printed question number (only numbers that occur once in the upload)."""
+    """Fill answers and solutions of waiting questions from the answer-key entries read on any page of the upload or
+    from an answer-key file added to it. An answer worked out by AI gives way to the key; a printed answer, or one from
+    an earlier key, stays.
+
+    Matching, per source (the upload's own pages, then each key file), tries in turn:
+    1. the printed section heading and number (the key's "Level 1" with questions under a Level 1 heading),
+    2. the section and number counted from where numbering starts again, when both sides have as many sections,
+    3. the number alone, when it occurs once.
+    Stores what matched and which entries found no question in the upload's report."""
     batch = get_batch(conn, batch_id)
-    entries = json.loads(batch["answer_key"] or "[]")
+    entries = [e for e in json.loads(batch["answer_key"] or "[]") if isinstance(e, dict)]
     if not entries:
         return 0
     items = [(r["id"], r["status"], json.loads(r["data"])) for r in conn.execute(
-        "SELECT id, status, data FROM staged_questions WHERE batch_id = ?", (batch_id,))]
-    # A skipped duplicate still occupies its printed number. Never let skipping it turn an ambiguous key into a match.
-    numbers = [str(it.get("number") or "") for _, _, it in items]
-    by_num = {str(it["number"]): (sid, it) for sid, status, it in items
-              if status == "pending" and it.get("number") and numbers.count(str(it["number"])) == 1}
-    entry_nums = [str(e.get("number") or "") for e in entries]
-    matched = 0
+        "SELECT id, status, data FROM staged_questions WHERE batch_id = ? ORDER BY chunk, id", (batch_id,))]
+    numbered = [(sid, status, it) for sid, status, it in items if str(it.get("number") or "").strip()]
+    q_rows = _restarts(numbered, lambda r: r[2]["number"])
+    q_sections = len({i for i, _ in q_rows})
+    level_of = lambda it: int(it.get("level") or 0)
+
+    def unique(pairs):
+        seen = {}
+        for key, row in pairs:
+            seen.setdefault(key, []).append(row)
+        return {k: v[0] for k, v in seen.items() if len(v) == 1}
+    # A skipped duplicate still occupies its printed number: it counts for uniqueness, and is never filled.
+    by_num = unique((str(r[2]["number"]), r) for _, r in q_rows)
+    by_restart = unique(((i, str(r[2]["number"])), r) for i, r in q_rows)
+    by_level = unique(((level_of(r[2]), str(r[2]["number"])), r) for _, r in q_rows if level_of(r[2]))
+
+    def level_in(section):
+        m = re.search(r"\b(?:level|lvl|exercise|ex)\s*(\d+)\b", _norm_section(section))
+        return int(m.group(1)) if m and 0 < int(m.group(1)) <= 4 else 0
+
+    matched, unmatched, filled = 0, [], set()
+    groups = {}
     for e in entries:
-        num = str(e.get("number") or "")
-        if not num or entry_nums.count(num) > 1 or num not in by_num:
-            continue
-        sid, it = by_num[num]
-        changed = False
-        if not it.get("answer") and e.get("answer"):
-            ans = _clean_answer(str(e["answer"]), it["qtype"], len(it.get("left") or []), len(it.get("right") or []))
-            if not ans and it["qtype"] in ("mcq_single", "mcq_multi"):
-                ans = _clean_answer(parsers.answer_letters(str(e["answer"])), it["qtype"])
-            if ans:
-                it.update(answer=ans, answer_from="key")
+        groups.setdefault(str(e.get("source") or "pdf"), []).append(e)
+    for source in sorted(groups, key=lambda g: (g != "pdf", g)):
+        group = sorted(groups[source], key=lambda e: (_int(e.get("chunk"), 0), _int(e.get("pos"), 0)))
+        e_rows = _restarts(group, lambda e: e.get("number"))
+        e_sections = len({i for i, _ in e_rows})
+        e_nums = [str(e.get("number") or "") for _, e in e_rows]
+        for idx, e in e_rows:
+            num = str(e.get("number") or "")
+            lvl = level_in(e.get("section"))
+            row = by_level.get((lvl, num)) if lvl else None
+            if row is None and e_sections == q_sections and e_sections > 1:
+                row = by_restart.get((idx, num))
+            if row is None and e_nums.count(num) == 1:
+                row = by_num.get(num)
+            if row is None:
+                unmatched.append((e.get("section") or "", num))
+                continue
+            sid, status, it = row
+            if status != "pending" or sid in filled:
+                continue
+            changed = False
+            if e.get("answer") and (not it.get("answer") or it.get("answer_from") == "ai"):
+                ans = _clean_answer(str(e["answer"]), it["qtype"], len(it.get("left") or []), len(it.get("right") or []))
+                if not ans and it["qtype"] in ("mcq_single", "mcq_multi"):
+                    ans = _clean_answer(parsers.answer_letters(str(e["answer"])), it["qtype"])
+                if ans:
+                    it.update(answer=ans, answer_from="key")
+                    changed = True
+            if not it.get("solution") and e.get("solution"):
+                it.update(solution=str(e["solution"]).strip(), solution_from="key")
                 changed = True
-        if not it.get("solution") and e.get("solution"):
-            it.update(solution=str(e["solution"]).strip(), solution_from="key")
-            changed = True
-        if changed:
-            matched += 1
-            conn.execute("UPDATE staged_questions SET data = ? WHERE id = ?", (json.dumps(it), sid))
+            if changed:
+                matched += 1
+                filled.add(sid)
+                conn.execute("UPDATE staged_questions SET data = ? WHERE id = ?", (json.dumps(it), sid))
+    report = json.loads(batch["report"] or "{}")
+    from_key = sum(1 for _, status, it in items if status == "pending" and it.get("answer_from") == "key")
+    report["answer_key"] = {"entries": len(entries), "answers_from_key": from_key,
+                            "unmatched": [f"{sec} Q{n}".strip() if sec else f"Q{n}" for sec, n in unmatched][:40],
+                            "unmatched_count": len(unmatched)}
+    conn.execute("UPDATE import_batches SET report = ? WHERE id = ?", (json.dumps(report), batch_id))
     return matched
+
+
+KEY_MAX_PAGES = 40
+KEY_PART_PAGES = 5
+
+
+def read_answer_key_file(name, data):
+    """Read a separate answer-key file (PDF, Word or photo) into entries [{section, number, answer, solution}].
+    Gemini reads it when a key is set; otherwise a typed PDF or Word file is read with code. No database work here:
+    the caller saves the entries (Gemini may take a while)."""
+    low = (name or "").lower()
+    if data[:4] == b"%PDF" or low.endswith(".pdf"):
+        kind = "pdf"
+    elif data[:2] == b"PK" or low.endswith(".docx"):
+        kind = "docx"
+    elif _image_type(data)[0]:
+        kind = "image"
+    else:
+        raise engine.EngineError("Choose the answer key as a PDF, a Word .docx file or a photo.")
+    limit = {"pdf": MAX_PDF_BYTES, "docx": MAX_DOCX_BYTES, "image": MAX_IMAGE_BYTES}[kind]
+    if len(data) > limit:
+        raise engine.EngineError("That answer key file is too large.")
+    if kind == "image":
+        if not ai.enabled():
+            raise engine.EngineError("Reading a photo of an answer key needs reading with AI, which is not switched on for this site yet.")
+        return ai.read_answer_key(_image_type(data)[1], data)
+    if kind == "docx":
+        lines = parsers.read_docx(data)["lines"]
+        if ai.enabled():
+            return ai.read_answer_key(text="\n".join(ln["text"] for ln in lines if ln.get("text")))
+        return _key_from_lines(lines, "\n")
+    try:
+        from pypdf import PdfReader
+        pages = len(PdfReader(io.BytesIO(data)).pages)
+    except ImportError:
+        raise engine.EngineError("Reading PDFs needs the pypdf package. On the server run: pip install pypdf")
+    except Exception:
+        raise engine.EngineError("That PDF could not be opened.")
+    if pages > KEY_MAX_PAGES:
+        raise engine.EngineError(f"The answer key has {pages} pages; up to {KEY_MAX_PAGES} can be added at once. Split it and add the parts.")
+    if not ai.enabled():
+        text = parsers.read_pdf_text(data)
+        if not text["typed"]:
+            raise engine.EngineError("This answer key is a scan. Reading scans needs reading with AI, which is not switched on for this site yet.")
+        return _key_from_lines(text["lines"], " ")
+    out = []
+    for first in range(1, pages + 1, KEY_PART_PAGES):
+        part = data if pages <= KEY_PART_PAGES else _pdf_pages(data, first, KEY_PART_PAGES)
+        if part is None:
+            raise engine.EngineError("That PDF could not be split into parts.")
+        out += ai.read_answer_key("application/pdf", part)
+    return out
+
+
+def _key_from_lines(lines, joiner):
+    """Entries from a typed key file, read with code: the answers ("1. B  2. C" or a Q.No / Ans table) and any
+    numbered hints or solutions."""
+    out = [{"section": f"#{sec}", "number": str(n), "answer": str(val), "solution": ""}
+           for sec, n, val in parsers._key_entries(lines)]
+    if not out:
+        out = [{"section": f"#{sec}", "number": str(n), "answer": "", "solution": text}
+               for sec, n, text, _ in parsers._solution_entries(lines, joiner) if text]
+    return out
+
+
+def add_answer_key(conn, batch_id, entries):
+    """Add entries read from a separate answer-key file to the upload and match them. Returns the key report."""
+    batch = get_batch(conn, batch_id)
+    old = json.loads(batch["answer_key"] or "[]")
+    n = len({e.get("source") for e in old if str(e.get("source") or "").startswith("file")}) + 1
+    new = [dict(e, chunk=0, pos=i, source=f"file{n}") for i, e in enumerate(entries) if isinstance(e, dict) and e.get("number")]
+    if not new:
+        raise engine.EngineError("No numbered answers were found in that file.")
+    conn.execute("UPDATE import_batches SET answer_key = ? WHERE id = ?", (json.dumps((old + new)[-4000:]), batch_id))
+    apply_answer_key(conn, batch_id)
+    report = json.loads(get_batch(conn, batch_id)["report"] or "{}").get("answer_key") or {}
+    return dict(report, added=len(new))
 
 
 def _tag_staged(conn, ws, batch_id, index):

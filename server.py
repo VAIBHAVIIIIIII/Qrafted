@@ -2424,6 +2424,22 @@ def import_diagram_lasso(ctx, bid):
         ctx.body.get("question_box"), ctx.body.get("reparse") is True, ctx.body.get("option"))
 
 
+@route("POST", r"/api/imports/(\d+)/answer-key", role="teacher", raw=True, usage="ai_reads")
+def import_answer_key(ctx, bid):
+    """A separate answer-key file (PDF, Word or photo; ?name= its file name) for this upload: its answers, hints
+    and solutions are matched to the questions by section and number. Returns what matched."""
+    bid = batch_for(ctx, bid)
+    if not ctx.raw:
+        raise ApiError(400, "The file reached Qrafted empty. Choose it again.")
+    name = str((ctx.query.get("name") or [""])[0])[:200]
+    ctx.conn.commit()  # reading may take a while: hold no write lock meanwhile
+    try:
+        entries = imports.read_answer_key_file(name, ctx.raw)
+    except ai.AiError as exc:
+        raise ApiError(502, f"The answer key could not be read just now: {exc}")
+    return imports.add_answer_key(ctx.conn, bid, entries)
+
+
 @route("POST", r"/api/imports/(\d+)/remove-auto-crop", role="teacher")
 def import_remove_auto_crop(ctx, bid):
     sid = ctx.body.get("id")

@@ -2534,6 +2534,11 @@ function readReport(d) {
     if (r.note) lines.push(r.note);
     lines.push('Printed answers and solutions are copied, never written by AI.');
   }
+  const k = r.answer_key;
+  if (k && k.entries) {
+    lines.push(`Answer key: ${plural(k.answers_from_key || 0, 'question')} ${k.answers_from_key === 1 ? 'has its' : 'have their'} answer from a key.` +
+      (k.unmatched_count ? ` ${k.unmatched_count} key ${k.unmatched_count === 1 ? 'entry' : 'entries'} found no question: ${(k.unmatched || []).join(', ')}${k.unmatched_count > (k.unmatched || []).length ? ' and more' : ''}.` : ''));
+  }
   if (!lines.length) return null;
   return h('div', { class: 'banner', style: 'margin:1rem 0' }, lines.map((l) => h('div', {}, l)));
 }
@@ -3209,6 +3214,28 @@ async function tabReview(ws, body, batchId) {
         } }, 'Read the rest'))));
     }).catch(() => {});
   }
+  // A separate answer key (PDF, Word or photo): its answers, hints and solutions are matched to the questions by
+  // section and number on the server. The list is not reloaded by itself, so edits made here are not lost.
+  const keyBox = h('div');
+  const keyInput = h('input', { type: 'file', accept: '.pdf,.docx,image/jpeg,image/png,image/webp', hidden: true, onchange: async () => {
+    const f = keyInput.files[0];
+    keyInput.value = '';
+    if (!f) return;
+    keyBtn.disabled = true;
+    keyBtn.textContent = 'Reading the answer key\u2026';
+    try {
+      const r = await uploadCall(`/api/imports/${d.id}/answer-key?name=${encodeURIComponent(f.name)}`, f);
+      put(keyBox, h('div', { class: 'banner', style: 'margin:1rem 0' }, h('div', { class: 'row spread' },
+        h('span', {}, `Read ${r.added} answer${r.added === 1 ? '' : 's'} from ${f.name}. ${r.answers_from_key || 0} question${r.answers_from_key === 1 ? ' has its' : 's have their'} answer from a key now.` +
+          (r.unmatched_count ? ` ${r.unmatched_count} found no question: ${(r.unmatched || []).slice(0, 12).join(', ')}${r.unmatched_count > 12 ? ' and more' : ''}.` : '')),
+        h('button', { class: 'btn small primary', type: 'button', title: 'Save or finish your edits first: reloading shows the list as the server has it',
+          onclick: () => render() }, 'Show the answers'))));
+    } catch (e) { toast(e.message, true); }
+    keyBtn.disabled = false;
+    keyBtn.textContent = 'Add answer key';
+  } });
+  const keyBtn = h('button', { class: 'btn small', type: 'button', title: 'A separate answer key, or hints and solutions, as a PDF, Word file or photo',
+    onclick: () => keyInput.click() }, 'Add answer key');
   // Questions with a diagram wait for the teacher to crop it.
   const cropBar = h('div', { class: 'banner warn', style: 'margin:1rem 0', hidden: true });
   function paintCropBar() {
@@ -3244,8 +3271,8 @@ async function tabReview(ws, body, batchId) {
   body.append(
     h('div', { class: 'row spread' }, h('div', {}, h('h2', {}, 'Review: ' + d.name),
       h('p', { class: 'muted', style: 'margin:.2rem 0 0' }, (d.source === 'pyq' ? 'Past-year paper' : 'Your own questions') + (d.source_ref ? ', ' + d.source_ref : '') + '. Nothing is saved until you press Save.')),
-    h('a', { class: 'btn small', href: `#/add/${ws.id}` }, 'Back')),
-    readReport(d),
+    h('div', { class: 'row' }, keyBtn, keyInput, h('a', { class: 'btn small', href: `#/add/${ws.id}` }, 'Back'))),
+    readReport(d), keyBox,
     readBox, cropBar,
     h('div', { class: 'row', style: 'margin:1rem 0' }, saveBtn, cleanBtn, lookBtn, skipBtn,
       can(ws, 'review_questions') ? h('button', { class: 'btn', type: 'button', title: 'Star every selected question before saving',
