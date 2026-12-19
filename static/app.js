@@ -2451,7 +2451,7 @@ async function tabAdd(ws, body, all) {
     const go = h('button', { class: 'btn primary', type: 'button', onclick: async () => {
       const files = [...file.files];
       if (!files.length) return toast('Choose the PDFs, or one .zip of PDFs, first.', true);
-      if (!aiOn) return toast('Reading with AI is not switched on for this site yet. Please ask Qrafted to turn it on.', true);
+      if (!aiOn) return toast('Reading is not set up on this server yet.', true);
       go.disabled = true;
       list.replaceChildren();
       let made = 0;

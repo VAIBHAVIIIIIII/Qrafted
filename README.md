@@ -1,4 +1,14 @@
-# Qrafted
+<a href="https://github.com/VAIBHAVIIIIIII"><img src="sketch.svg" width="100%" alt="Qrafted — can we skip repeated questions? Back to Vaibhavi’s sketchbook"/></a>
+
+## Qrafted
+
+**What to explore first:** [Quick start](#run-it) · [Tiers](#tiers-what-each-institute-gets) · [PYQ desk](#the-pyq-desk-filling-the-shared-library) · [Paper patterns](#paper-patterns) · [Generator rules](#the-rules-the-generator-follows) · [Deployment](#deploying)
+
+| Paper creation | Question curation | Institute operations |
+| --- | --- | --- |
+| Topic and difficulty-aware generation, no-repeat rules, exam patterns | Banks per exam and subject, shared PYQ library, reviewed AI reading of whole papers | Separate institute data, tiers and exam licences, roles, online tests, backups |
+
+To run the test suite: `python3 -m unittest discover tests`. Install `pypdf` and `pillow` to exercise the PDF and image paths.
 
 A web app for a JEE coaching institute. Each subject teacher keeps a private question bank for their
 batch, picks topics and a paper format, and Qrafted builds a balanced paper that avoids repeating
@@ -43,8 +53,24 @@ else ever opens them:
 `QRAFTED_INSTITUTE`, or the only institute on the server. Sign-in asks only for the username and password. The session
 cookie names the institute, and every request opens only that institute's file.
 
-**Logo.** The sign-in page and the top bar show `static/brand/logo.png` (put the institute's logo there), and fall back
-to the placeholder `static/brand/logo.svg`.
+**Logo.** The sign-in page, the top bar and the student test screen show the logo the institute's admin uploads under
+Admin, Printing; until then they show the Qrafted logo (`static/brand/logo.png`).
+
+## Tiers: what each institute gets
+
+Besides its licensed exams (the package), every institute has a tier, set by the owner at `/owner` (New institute or
+Licence):
+
+| Tier | Features |
+| --- | --- |
+| Starter | Make papers: papers and scheduled tests from the PYQ library of its licensed exams |
+| Standard | Starter, plus Add questions: its own banks, typing and uploading papers, notes and books |
+| Pro | Standard, plus Online tests (CBT) and Results and analysis (results panel, student analysis, rank lists, marks over time) |
+
+The owner can tick single features on or off; the tier then shows as Custom. The server refuses anything that is off
+(`FEATURE_ROUTES` in `server.py`, code `feature_off`) and the screens hide its links. Students cannot sign in to online
+tests when they are off. Institutes from before tiers keep every feature (Pro). The licence keeps the features
+themselves (`licences.features`), so moving features between tiers later changes no institute by surprise.
 
 ## Exam domains, banks and permissions
 
@@ -342,9 +368,40 @@ A complete exam can be given as a timed online test that students take on a phon
   "Tag difficulties with AI" on the Questions tab tags a whole existing bank, and a CSV row with an
   empty difficulty column is tagged on import.
 
+## The PYQ desk: filling the shared library
+
+The owner fills the PYQ library with the same tools institutes use. On the owner page, **Open the PYQ desk** opens a
+workspace (`data/institutes/pyq-desk/`, marked `kind = 'library'` in `control.db`) in a new tab, signed in with a
+one-time link that works for two minutes. It has a bank for every subject of every exam, every upload and review tool
+below, and a **PYQ library desk** card on its Home page:
+
+- Upload past papers (Add questions, **Many past papers at once**), review them on the **Uploads** page or each review
+  screen, and approve them.
+- **Publish** copies every approved question not in the library yet into `data/library.db`, with its subject, syllabus
+  topic, exam, year and shift (read from the upload's note, such as "JEE Main 2024, 5 April, Shift 2") and its
+  diagrams. A question needs a syllabus topic (not a custom topic or Not sorted); the card lists what could not go in.
+  The same question already in the library adds its exam to the library copy.
+- Institutes see library questions of the exams they are licensed for, as before. A question changed on the desk
+  after publishing keeps its library copy; delete the copy on the owner's PYQ library screen and publish again.
+
+The desk is never listed as an institute, never counts as "the only institute on the server", and nobody signs in to
+it with a password. It is backed up with the institutes.
+
+## Many past papers at once, and the Uploads page
+
+- **Many past papers at once** (Add questions) takes as many PDFs as you pick, or one .zip of PDFs (up to 40 MB).
+  Each paper becomes its own upload, marked as a past paper, with the year, date and shift from its file name
+  (`papernames.py`: "JEE-Main_Evening-Shift-2_05-04-2024.pdf" is "JEE Main 2024, 5 April, Shift 2"). From "All
+  subjects", each question goes to its own subject's bank. A file name already uploaded to the bank is skipped.
+- **Uploads take turns.** At most `QRAFTED_UPLOADS_AT_ONCE` uploads (default 1) are read at once on the server; the
+  rest wait in line and say how many are ahead. Closing the page does not stop them.
+- **Uploads page** (side menu): every unfinished upload with its reading progress, how many questions are clean and
+  how many need a look. **Save all clean** saves the clean questions of every finished upload, with the same rules as
+  Save clean on a review screen (`imports.review_concerns`); paragraphs and questions that need a look stay for review.
+
 ## Adding questions
 
-"Add questions" opens with five choices: upload a PDF or Word file, capture a photo, import a CSV, type one question (including matrix match), or type a paragraph with its questions.
+"Add questions" opens with these choices: upload a PDF or Word file, many past papers at once, capture a photo, import a CSV, type one question (including matrix match), type a paragraph with its questions, or import an export file.
 
 - **Typed PDF and Word (.docx): read with code, no AI.** If a PDF has a text layer, `parsers.py` reads it:
   numbered questions (`1.`, `Q1.`, `1)`, `(1)`), options `(A)`..`(D)`, `(a)`..`(d)`, `(1)`..`(4)` or `A.`, printed
